@@ -1721,6 +1721,11 @@ class MainWindow(QMainWindow):
         cached = self._load_library_cache(folder)
         if cached is not None:
             self.library_tracks = cached
+            # Merge label/comment from Serato's DB V2 even when loading from
+            # cache — the cached values come from audio tags, but the user may
+            # have edited label/comment inside Serato, so the DB V2 values
+            # are what they actually see in Serato.
+            self._merge_serato_label_comment(folder)
             self._library_cache_loaded = True
             self._refresh_library_status()
             self.btn_match.setEnabled(True)
