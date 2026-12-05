@@ -1149,11 +1149,14 @@ class LibraryReader:
     # Metadata writing (title / artist / album)
     # ------------------------------------------------------------------
 
-    _ID3_FRAME_MAP = {"title": "TIT2", "artist": "TPE1", "album": "TALB", "genre": "TCON"}
-    _MP4_TAG_MAP = {"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "genre": "\xa9gen"}
+    _ID3_FRAME_MAP = {"title": "TIT2", "artist": "TPE1", "album": "TALB", "genre": "TCON",
+                      "label": "TPUB", "comment": "COMM"}
+    _MP4_TAG_MAP = {"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "genre": "\xa9gen",
+                    "label": "----:com.apple.iTunes:LABEL", "comment": "\xa9cmt"}
 
     @staticmethod
-    def set_tags(filepath: str, title=None, artist=None, album=None, genre=None) -> tuple:
+    def set_tags(filepath: str, title=None, artist=None, album=None, genre=None,
+                 label=None, comment=None) -> tuple:
         """Overwrite the title/artist/album/genre tags of an audio file.
 
         Only the fields passed as non-``None`` are written (an empty string is a
@@ -1164,7 +1167,8 @@ class LibraryReader:
         """
         fields = {
             k: v for k, v in (("title", title), ("artist", artist),
-                              ("album", album), ("genre", genre))
+                              ("album", album), ("genre", genre),
+                              ("label", label), ("comment", comment))
             if v is not None
         }
         if not fields:
@@ -1188,15 +1192,19 @@ class LibraryReader:
 
     @staticmethod
     def _set_tags_mp3(filepath: str, fields: dict) -> tuple:
-        from mutagen.id3 import TIT2, TPE1, TALB, TCON
+        from mutagen.id3 import TIT2, TPE1, TALB, TCON, TPUB, COMM
         from mutagen.mp3 import MP3
 
         audio = MP3(filepath)
         if audio.tags is None:
             audio.add_tags()
-        frame_cls = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON}
+        frame_cls = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON,
+                     "label": TPUB, "comment": COMM}
         for f, val in fields.items():
-            audio.tags[LibraryReader._ID3_FRAME_MAP[f]] = frame_cls[f](encoding=3, text=[val])
+            if f == "comment":
+                audio.tags["COMM::XXX:'"] = COMM(encoding=3, lang="XXX", desc="", text=[val])
+            else:
+                audio.tags[LibraryReader._ID3_FRAME_MAP[f]] = frame_cls[f](encoding=3, text=[val])
         audio.save()
         return (True, "Tag aggiornati")
 
@@ -1205,8 +1213,10 @@ class LibraryReader:
         from mutagen.flac import FLAC
 
         audio = FLAC(filepath)
+        vorbis_map = {"title": "title", "artist": "artist", "album": "album",
+                      "genre": "genre", "label": "label", "comment": "comment"}
         for f, val in fields.items():
-            audio[f] = [val]
+            audio[vorbis_map.get(f, f)] = [val]
         audio.save()
         return (True, "Tag aggiornati")
 
@@ -1222,7 +1232,7 @@ class LibraryReader:
 
     @staticmethod
     def _set_tags_wav(filepath: str, fields: dict) -> tuple:
-        from mutagen.id3 import ID3, TIT2, TPE1, TALB, TCON
+        from mutagen.id3 import ID3, TIT2, TPE1, TALB, TCON, TPUB, COMM
 
         ext = os.path.splitext(filepath)[1].lower()
         audio = None
@@ -1245,9 +1255,13 @@ class LibraryReader:
             except Exception:
                 id3_tags = ID3()
 
-        frame_cls = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON}
+        frame_cls = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON,
+                     "label": TPUB, "comment": COMM}
         for f, val in fields.items():
-            id3_tags[LibraryReader._ID3_FRAME_MAP[f]] = frame_cls[f](encoding=3, text=[val])
+            if f == "comment":
+                id3_tags["COMM"] = COMM(encoding=3, lang="XXX", desc="", text=[val])
+            else:
+                id3_tags[LibraryReader._ID3_FRAME_MAP[f]] = frame_cls[f](encoding=3, text=[val])
 
         if audio is not None and getattr(audio, 'tags', None) is not None:
             audio.tags = id3_tags

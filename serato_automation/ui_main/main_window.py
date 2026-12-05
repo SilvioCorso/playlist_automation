@@ -2241,6 +2241,9 @@ class MainWindow(QMainWindow):
         gh = group_table.horizontalHeader()
         gh.setStretchLastSection(False)
         gh.setSectionsMovable(True)   # allow drag-reorder of columns
+        gh.setSectionsClickable(True)  # allow click-to-sort
+        gh.setSortIndicatorShown(True)
+        gh.sectionClicked.connect(lambda col, t=group_table: self._sort_editing_table(t, col))
         group_table.setColumnWidth(E_COL_FILE, 200)
         group_table.setColumnWidth(E_COL_TITLE, 230)
         group_table.setColumnWidth(E_COL_ARTIST, 170)
@@ -2444,16 +2447,22 @@ class MainWindow(QMainWindow):
             bpm_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             table.setItem(row, E_COL_BPM, bpm_item)
 
-            # Label — read-only
+            # Label — editable (saved to audio tags + Serato DB V2)
             label_val = (getattr(track, "label", "") or "").strip()
             label_item = QTableWidgetItem(label_val if label_val else "-")
-            label_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            label_item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsEditable
+            )
             table.setItem(row, E_COL_LABEL, label_item)
 
-            # Comment — read-only
+            # Comment — editable (saved to audio tags + Serato DB V2)
             comment_val = (getattr(track, "comment", "") or "").strip()
             comment_item = QTableWidgetItem(comment_val if comment_val else "-")
-            comment_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            comment_item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsEditable
+            )
             table.setItem(row, E_COL_COMMENT, comment_item)
 
             hc = self._hotcue_count(track.filepath or "")
@@ -2540,36 +2549,107 @@ class MainWindow(QMainWindow):
         return entries
 
     def _sort_editing(self, col):
-        """Sort the Editing table alphabetically by a column (except 'Action')."""
-        if col in (E_COL_ACTION, E_COL_DELETE) or self.editing_table.rowCount() == 0:
+        """Sort the flat Editing table by a column."""
+        self._sort_editing_table(self.editing_table, col)
+
+    def _sort_editing_table(self, table, col):
+        """Sort any editing table (flat or accordion group) alphabetically by a
+        column. Clicks on Action/Delete/Player columns are ignored."""
+        if col in (E_COL_ACTION, E_COL_DELETE, E_COL_PLAYER) or table.rowCount() == 0:
             return
-        prev_col, prev_asc = getattr(self, "_editing_sort", (None, True))
+        # Track sort state per-table (stored on the table widget itself).
+        prev_col, prev_asc = getattr(table, "_sort_state", (None, True))
         ascending = (not prev_asc) if prev_col == col else True
 
-        entries = self._capture_editing_entries()
+        # Capture current cell values (including unsaved edits) + tracks.
+        row_tracks = getattr(table, "_row_tracks_list", None)
+        if row_tracks is None:
+            # Flat editing table uses self._row_tracks; accordion uses closure.
+            # For the flat table, self._row_tracks is set by _populate_editing_entries.
+            # For accordion tables, we extract tracks from the cells.
+            row_tracks = []
+            for r in range(table.rowCount()):
+                # Find the track: check if the table has _dup_group_data
+                if hasattr(table, "_dup_group_data"):
+                    g = table._dup_group_data
+                    if r < len(g["tracks"]):
+                        row_tracks.append(g["tracks"][r][0])
+                    else:
+                        row_tracks.append(None)
+                else:
+                    rt = getattr(self, "_row_tracks", [])
+                    if r < len(rt):
+                        row_tracks.append(rt[r])
+                    else:
+                        row_tracks.append(None)
 
-        def sort_key(e):
-            t = e["track"]
+        def _txt(row, c):
+            it = table.item(row, c)
+            return it.text() if it is not None else ""
+
+        def sort_key(row):
+            t = row_tracks[row] if row < len(row_tracks) else None
             if col == E_COL_FILE:
-                return os.path.basename(t.filepath or "").lower()
+                return os.path.basename(getattr(t, "filepath", "") or "").lower()
             if col == E_COL_TITLE:
-                return (e["title"] or "").lower()
+                return _txt(row, E_COL_TITLE).lower()
             if col == E_COL_ARTIST:
-                return (e["artist"] or "").lower()
+                return _txt(row, E_COL_ARTIST).lower()
             if col == E_COL_ALBUM:
-                return (e["album"] or "").lower()
+                return _txt(row, E_COL_ALBUM).lower()
             if col == E_COL_GENRE:
-                return (e["genre"] or "").lower()
+                return _txt(row, E_COL_GENRE).lower()
+            if col == E_COL_BPM:
+                return _txt(row, E_COL_BPM).lower()
+            if col == E_COL_LABEL:
+                return _txt(row, E_COL_LABEL).lower()
+            if col == E_COL_COMMENT:
+                return _txt(row, E_COL_COMMENT).lower()
             if col == E_COL_HOTCUE:
-                c = self._hotcue_count(t.filepath or "")
+                c = self._hotcue_count(getattr(t, "filepath", "") or "")
                 return c if isinstance(c, int) else -1
-            return (t.filepath or "").lower()   # E_COL_LOCATION
+            return getattr(t, "filepath", "").lower()
 
-        entries.sort(key=sort_key, reverse=not ascending)
-        self._editing_sort = (col, ascending)
-        self._populate_editing_entries(entries)
+        rows = list(range(table.rowCount()))
+        rows.sort(key=sort_key, reverse=not ascending)
+        table._sort_state = (col, ascending)
+
+        # Rebuild the table rows in sorted order.
+        # For the flat editing table, use _capture_editing_entries + repopulate.
+        # For accordion tables, reorder rows in-place (swap cell contents).
+        if table is self.editing_table:
+            entries = self._capture_editing_entries()
+            entries.sort(key=lambda e: sort_key(rows.index(0)), reverse=not ascending)
+            # Re-sort entries by the same key
+            ordered = [entries[rows.index(r)] for r in range(len(entries))] if len(entries) == len(rows) else entries
+            self._populate_editing_entries(ordered)
+        else:
+            # Accordion table: reorder rows in-place by swapping all cell items.
+            # Collect all items/widgets per row, then reassign.
+            ncols = table.columnCount()
+            row_data = []
+            for r in range(table.rowCount()):
+                items = []
+                for c in range(ncols):
+                    items.append(table.takeItem(r, c))
+                widgets = {}
+                for c in range(ncols):
+                    w = table.cellWidget(r, c)
+                    if w:
+                        table.removeCellWidget(r, c)
+                        widgets[c] = w
+                row_data.append((items, widgets))
+            # Place rows in sorted order
+            for new_row, old_row in enumerate(rows):
+                items, widgets = row_data[old_row]
+                for c in range(ncols):
+                    if items[c]:
+                        table.setItem(new_row, c, items[c])
+                    if c in widgets:
+                        table.setCellWidget(new_row, c, widgets[c])
+
         order = Qt.SortOrder.AscendingOrder if ascending else Qt.SortOrder.DescendingOrder
-        self.editing_table.horizontalHeader().setSortIndicator(col, order)
+        table.horizontalHeader().setSortIndicator(col, order)
 
     def _row_values(self, row, table=None):
         table = table or self.editing_table
@@ -2577,7 +2657,8 @@ class MainWindow(QMainWindow):
             it = table.item(row, col)
             return it.text() if it is not None else ""
         return (_txt(E_COL_TITLE), _txt(E_COL_ARTIST),
-                _txt(E_COL_ALBUM), _txt(E_COL_GENRE))
+                _txt(E_COL_ALBUM), _txt(E_COL_GENRE),
+                _txt(E_COL_LABEL), _txt(E_COL_COMMENT))
 
     def _hotcue_count(self, path):
         """Number of Serato hotcues for a file (cached). None if unknown."""
@@ -2621,7 +2702,7 @@ class MainWindow(QMainWindow):
         *table* when the row lives in a table other than self.editing_table
         (e.g. an Advanced Duplicates accordion group).
         """
-        new_title, new_artist, new_album, new_genre = self._row_values(row, table)
+        new_title, new_artist, new_album, new_genre, new_label, new_comment = self._row_values(row, table)
 
         # Release the audio player if it currently holds this file (Windows would
         # otherwise lock it and the tag write would fail).
@@ -2634,7 +2715,9 @@ class MainWindow(QMainWindow):
 
         ok, msg = LibraryReader.set_tags(
             track.filepath, title=new_title, artist=new_artist,
-            album=new_album, genre=new_genre
+            album=new_album, genre=new_genre,
+            label=new_label if new_label != "-" else "",
+            comment=new_comment if new_comment != "-" else "",
         )
         if not ok:
             return (False, msg)
@@ -2643,6 +2726,8 @@ class MainWindow(QMainWindow):
         track.artist = new_artist
         track.album = new_album
         track.genre = new_genre
+        track.label = new_label if new_label != "-" else ""
+        track.comment = new_comment if new_comment != "-" else ""
         if not hasattr(self, "_editing_saved_paths"):
             self._editing_saved_paths = set()
         self._editing_saved_paths.add(track.filepath or "")
@@ -2671,8 +2756,36 @@ class MainWindow(QMainWindow):
             )
             return
         self._save_editing_cache()
+        # Auto-update Serato's DB V2 for this track (silently skips if Serato
+        # is running or no DB found — the manual button remains for those cases).
+        self._auto_update_serato_for_track(track)
         name = f"{track.artist} - {track.title}".strip(" -")
         self.statusBar().showMessage(tr("edit_saved_ok", name=name))
+
+    def _auto_update_serato_for_track(self, track):
+        """Update Serato's database V2 for a single track after a row save.
+        Silently skips if Serato is running or no DB found."""
+        try:
+            if serato_database.is_serato_running():
+                return
+            folder = self.music_folder_input.text().strip()
+            if not folder:
+                return
+            rel = serato_database.normalize_rel_path(track.filepath or "")
+            if not rel:
+                return
+            updates = {rel: {
+                "title": track.title or "",
+                "artist": track.artist or "",
+                "album": track.album or "",
+                "genre": track.genre or "",
+                "label": getattr(track, "label", "") or "",
+                "comment": getattr(track, "comment", "") or "",
+            }}
+            serato_database.update_all_databases_metadata(folder, updates)
+            self._logger.info("Serato DB auto-aggiornato per: %s", track.filepath)
+        except Exception as e:
+            self._logger.warning("Auto-update Serato fallito: %s", e)
 
     def _editing_delete_row(self, track, table=None, row=None):
         """Send the track's file to the Recycle Bin and purge it from Serato.
