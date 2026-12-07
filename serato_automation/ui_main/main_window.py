@@ -2435,6 +2435,10 @@ class MainWindow(QMainWindow):
 
     def _populate_editing_table(self, tracks):
         """Fill the Editing table from a fresh list of library tracks."""
+        # Flush any pending debounced auto-save BEFORE rebuilding the table —
+        # otherwise the row references in the dirty set would point at items
+        # that are about to be destroyed.
+        self._auto_save_flush_now()
         # Leaving Advanced Duplicates mode: fully reset the accordion state so
         # no stale group widgets / pending deferred rebuilds / column-layout
         # timers leak into the new mode (the root cause of the recurring
@@ -2942,29 +2946,37 @@ class MainWindow(QMainWindow):
         """
         return getattr(self, "_auto_save_count", 0) > 0
 
+    # --- Auto-save debounce (safety valve) ---
+    # The save itself is guarded by blockSignals (see _write_editing_row +
+    # _populate_editing_entries + _auto_save_flush) so itemChanged can't
+    # re-trigger it. The debounce is an EXTRA safety valve: even if some edge
+    # case bypassed the block, the save can only fire at most once per
+    # AUTO_SAVE_DEBOUNCE_MS, so the disk can NEVER flood with 5-6 saves/sec
+    # (the crash pattern from the user's logs: 14:31, 16:18, 17:22). It also
+    # coalesces rapid edits (typing in a cell) into one save per row.
+    AUTO_SAVE_DEBOUNCE_MS = 250
+
+    def _auto_save_timer_obj(self):
+        """Lazily create + return the single shared debounce timer."""
+        t = getattr(self, "_auto_save_debounce", None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._auto_save_flush)
+            self._auto_save_debounce = t
+            self._auto_save_dirty = {}  # {id(table): (table, {row: track})}
+        return t
+
     def _on_editing_cell_changed(self, item):
         """Auto-save when a user edits a cell and presses Enter / clicks away.
         Connected to itemChanged on the editing tables.
 
-        GUARD (three layers, all required — the boolean flag alone was NOT
-        enough and caused an infinite auto-save loop that crashed the app):
-          1) _suppress_auto_save            — set during populate / programmatic
-                                               item changes.
-          2) _auto_save_count > 0           — set during the save itself, so a
-                                               re-entrant itemChanged (fired by
-                                               setBackground in _write_editing_row)
-                                               is ignored even if it arrives via
-                                               a deferred/queued emission AFTER
-                                               the boolean flag was cleared.
-          3) table.blockSignals(True)       — blocks itemChanged at the source
-                                               for the whole save duration so
-                                               setBackground cannot re-emit it at
-                                               all (synchronous OR queued).
-        Without all three, _write_editing_row's setBackground(item) fired
-        itemChanged again, which (once _suppress_auto_save was cleared in the
-        finally) re-triggered a full save -> setBackground -> itemChanged -> ...
-        Each iteration wrote the 5726-track cache + a Serato DB backup, so the
-        loop flooded the disk with backups and crashed the program.
+        DEBOUNCED: the actual save is deferred by AUTO_SAVE_DEBOUNCE_MS so rapid
+        edits (and any re-entrant itemChanged from setBackground) coalesce into
+        ONE save per row. The flush (_auto_save_flush) blocks itemChanged on the
+        table for the whole save duration (see blockSignals guard there), so the
+        save cannot re-trigger itself. This is the fix for the infinite
+        auto-save loop that crashed the app 3 times (14:31, 16:18, 17:22).
         """
         if getattr(self, "_suppress_auto_save", False):
             return
@@ -2990,28 +3002,75 @@ class MainWindow(QMainWindow):
         col = item.column()
         if col not in E_EDITABLE_COLS:
             return
-        # Auto-save (write tags + update Serato). Block itemChanged on the table
-        # for the whole duration so setBackground (called inside
-        # _write_editing_row to highlight the saved row) cannot re-fire this
-        # slot — neither synchronously nor via a deferred emission.
+        # Mark the row dirty + (re)start the debounce timer. The latest track
+        # object wins (the row's track is stable, but be defensive).
+        timer = self._auto_save_timer_obj()
+        dirty = getattr(self, "_auto_save_dirty", None)
+        if dirty is None:
+            dirty = {}
+            self._auto_save_dirty = dirty
+        key = id(table)
+        entry = dirty.get(key)
+        if entry is None:
+            entry = (table, {})
+            dirty[key] = entry
+        entry[1][row] = track
+        timer.start(self.AUTO_SAVE_DEBOUNCE_MS)
+
+    def _auto_save_flush(self):
+        """Fire the deferred auto-save for every dirty row.
+
+        Block itemChanged on each table for the whole save ( setBackground in
+        _write_editing_row would otherwise re-emit itemChanged and re-enter
+        _on_editing_cell_changed -> save -> setBackground -> ... = the infinite
+        loop that crashed the app ). Clear the dirty set FIRST so a re-entrant
+        itemChanged (if any slipped through) adds to a fresh set instead of
+        re-saving the same rows in this flush.
+        """
+        dirty = getattr(self, "_auto_save_dirty", None)
+        if not dirty:
+            return
+        # Snapshot + clear so re-entrant signals queue into a fresh batch.
+        snapshot = list(dirty.values())
+        dirty.clear()
         self._auto_save_count = getattr(self, "_auto_save_count", 0) + 1
         self._suppress_auto_save = True
-        was_blocked = table.blockSignals(True)
         try:
-            ok, msg = self._write_editing_row(row, track, table)
-            if ok:
-                self._save_editing_cache()
-                self._auto_update_serato_for_track(track)
-                # NOTE: the saved-row highlight is already applied inside
-                # _write_editing_row (it calls setBackground on the editable
-                # columns). Do NOT set it again here — a second setBackground
-                # would only add another itemChanged emission to suppress.
+            cache_saved = False
+            for table, rows in snapshot:
+                # table may have been destroyed (accordion group removed) --
+                # probe before touching it.
+                try:
+                    _ = table.rowCount()  # raises RuntimeError if C++ gone
+                except Exception:
+                    continue
+                was_blocked = table.blockSignals(True)
+                try:
+                    for row, track in rows.items():
+                        try:
+                            ok, _msg = self._write_editing_row(row, track, table)
+                            if ok and not cache_saved:
+                                self._save_editing_cache()
+                                cache_saved = True
+                            if ok:
+                                self._auto_update_serato_for_track(track)
+                        except Exception as e:
+                            self._logger.warning("Auto-save row failed: %s", e)
+                finally:
+                    table.blockSignals(was_blocked)
         except Exception as e:
-            self._logger.warning("Auto-save failed: %s", e)
+            self._logger.warning("Auto-save flush failed: %s", e)
         finally:
-            table.blockSignals(was_blocked)
             self._suppress_auto_save = False
             self._auto_save_count = getattr(self, "_auto_save_count", 1) - 1
+
+    def _auto_save_flush_now(self):
+        """Flush any pending debounced auto-save immediately (used on close /
+        section switch so unsaved edits aren't lost)."""
+        t = getattr(self, "_auto_save_debounce", None)
+        if t is not None and t.isActive():
+            t.stop()
+        self._auto_save_flush()
 
     def _auto_update_serato_for_track(self, track):
         """Update Serato's database V2 for a single track after a row save.
@@ -3792,6 +3851,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, tr("title_log"), self._log_path)
 
     def closeEvent(self, event):
+        # Flush any pending debounced auto-save so unsaved edits aren't lost.
+        self._auto_save_flush_now()
         # Stop audio player before closing (no leaks)
         self._player_cleanup()
         # Cooperative cancellation of running workers — never hard-terminate
