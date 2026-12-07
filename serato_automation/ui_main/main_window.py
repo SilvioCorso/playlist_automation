@@ -203,12 +203,20 @@ class MainWindow(QMainWindow):
         """Play audio for the given RESULTS-table row — stop previous first."""
         if not self._player_available:
             return
-        # Same results row already active: resume from pause or do nothing.
+        # Same results row already active: resume from pause, or reload+replay
+        # if the track ended (StoppedState).
         if (self._player_current_source == "results"
                 and self._player_current_row == row):
-            if self._player.playbackState() == QMediaPlayer.PlaybackState.PausedState:
+            state = self._player.playbackState()
+            if state == QMediaPlayer.PlaybackState.PausedState:
                 self._player.play()
-            return
+                return
+            if state == QMediaPlayer.PlaybackState.PlayingState:
+                return  # already playing
+            # StoppedState: the track ended (or was stopped after an auto-save
+            # wrote tags to its file). Fall through to reload the source + replay
+            # from the start so the user can replay the same row without first
+            # clicking another row's player.
         # Stop whatever is playing in EITHER table first.
         if self._player_current_row >= 0:
             self._player_stop_current()
@@ -244,9 +252,19 @@ class MainWindow(QMainWindow):
         if (self._player_current_source == "editing"
                 and self._player_current_row == row
                 and getattr(self, "_player_editing_tracks", None) is tracks):
-            if self._player.playbackState() == QMediaPlayer.PlaybackState.PausedState:
+            state = self._player.playbackState()
+            if state == QMediaPlayer.PlaybackState.PausedState:
+                # Resume from pause.
                 self._player.play()
-            return
+                return
+            if state == QMediaPlayer.PlaybackState.PlayingState:
+                # Already playing this row — nothing to do.
+                return
+            # StoppedState: the track ended (or was stopped after an auto-save
+            # wrote tags to its file). Fall through to reload the source + replay
+            # from the start. Without this, the user would have to click ANOTHER
+            # row's player first to reset _player_current_row before being able
+            # to replay the same row.
         if self._player_current_row >= 0:
             self._player_stop_current()
         if row < 0 or row >= len(tracks):
