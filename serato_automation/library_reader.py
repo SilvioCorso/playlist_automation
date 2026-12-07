@@ -1201,8 +1201,15 @@ class LibraryReader:
         frame_cls = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON,
                      "label": TPUB, "comment": COMM}
         for f, val in fields.items():
+            val = str(val) if val is not None else ""
             if f == "comment":
-                audio.tags["COMM::XXX:'"] = COMM(encoding=3, lang="XXX", desc="", text=[val])
+                # Remove existing COMM frames and add a new one (avoids key
+                # mismatch issues that caused "can't concat str to bytes").
+                try:
+                    audio.tags.delall("COMM")
+                except Exception:
+                    pass
+                audio.tags.add(COMM(encoding=3, lang="XXX", desc="", text=[val]))
             else:
                 audio.tags[LibraryReader._ID3_FRAME_MAP[f]] = frame_cls[f](encoding=3, text=[val])
         audio.save()
@@ -1216,6 +1223,7 @@ class LibraryReader:
         vorbis_map = {"title": "title", "artist": "artist", "album": "album",
                       "genre": "genre", "label": "label", "comment": "comment"}
         for f, val in fields.items():
+            val = str(val) if val is not None else ""
             audio[vorbis_map.get(f, f)] = [val]
         audio.save()
         return (True, "Tag aggiornati")
@@ -1264,8 +1272,13 @@ class LibraryReader:
         frame_cls = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON,
                      "label": TPUB, "comment": COMM}
         for f, val in fields.items():
+            val = str(val) if val is not None else ""
             if f == "comment":
-                id3_tags["COMM"] = COMM(encoding=3, lang="XXX", desc="", text=[val])
+                try:
+                    id3_tags.delall("COMM")
+                except Exception:
+                    pass
+                id3_tags.add(COMM(encoding=3, lang="XXX", desc="", text=[val]))
             else:
                 id3_tags[LibraryReader._ID3_FRAME_MAP[f]] = frame_cls[f](encoding=3, text=[val])
 

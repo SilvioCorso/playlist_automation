@@ -1141,6 +1141,9 @@ class MainWindow(QMainWindow):
         self._editing_cols_timer.timeout.connect(self._on_editing_cols_changed)
         hh.sectionResized.connect(lambda *_, t=self.editing_table: self._schedule_save_editing_columns(t))
         hh.sectionMoved.connect(lambda *_, t=self.editing_table: self._schedule_save_editing_columns(t))
+        # Auto-save: when a user edits a cell and presses Enter, save
+        # automatically (no Save button needed).
+        self.editing_table.itemChanged.connect(self._on_editing_cell_changed)
 
         # Stacked container: page 0 = the flat editing table (used by Easy
         # Duplicates / Clean Library / Find Differences); page 1 = the Advanced
@@ -2310,6 +2313,9 @@ class MainWindow(QMainWindow):
         # Propagate column moves/resizes from this table to all the others.
         gh.sectionResized.connect(lambda *_, t=group_table: self._schedule_save_editing_columns(t))
         gh.sectionMoved.connect(lambda *_, t=group_table: self._schedule_save_editing_columns(t))
+        # Auto-save: when a user edits a cell and presses Enter, save
+        # automatically (no Save button needed).
+        group_table.itemChanged.connect(self._on_editing_cell_changed)
         # Track this table so layout changes on other tables propagate to it.
         self._dup_group_tables.append(group_table)
 
@@ -2388,12 +2394,9 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_dup_group_tables"):
             self._dup_group_tables = [t for t in self._dup_group_tables if t is not table]
         if g["count"] < 2:
-            # Group no longer has duplicates -> remove the whole group widget.
-            gw = content.parentWidget()
-            if gw is not None:
-                gw.setParent(None)
-                gw.deleteLater()
-            return
+            # Don't auto-remove the group — the user wants to keep editing the
+            # remaining track. Rebuild with whatever is left (even 1 track).
+            pass
         # Rebuild the group's table with the remaining tracks (keeps indices +
         # player wiring consistent). Remove the old table widget first.
         layout = content.layout()
@@ -2440,6 +2443,8 @@ class MainWindow(QMainWindow):
 
     def _populate_editing_entries(self, entries, table=None, play_handler=None,
                                   set_global=True):
+        # Suppress auto-save during programmatic population.
+        self._suppress_auto_save = True
         """(Re)build the Editing table rows from entry dicts.
 
         Used by the initial fill and by column sorting (which re-reads the current
@@ -2529,7 +2534,7 @@ class MainWindow(QMainWindow):
             btn = QPushButton(tr("edit_confirm_btn"))
             btn.setObjectName("successBtn")
             btn.clicked.connect(
-                lambda _=False, r=row, t=track, tbl=table: self._editing_confirm_row(r, t, tbl)
+                lambda _=False, r=row, t=track, tbl=table: self._hide_editing_row(r, t, tbl)
             )
             table.setCellWidget(row, E_COL_ACTION, btn)
 
@@ -2572,6 +2577,8 @@ class MainWindow(QMainWindow):
             self._btn_edit_copy.setEnabled(has_rows)
             self._btn_update_serato.setEnabled(has_rows)
             self.editing_status.setText(tr("edit_status_count", count=len(entries)))
+        # Re-enable auto-save after population.
+        self._suppress_auto_save = False
 
     def _capture_editing_entries(self):
         """Read the current cell values (including unsaved edits) into entries."""
@@ -2796,11 +2803,101 @@ class MainWindow(QMainWindow):
             )
             return
         self._save_editing_cache()
-        # Auto-update Serato's DB V2 for this track (silently skips if Serato
-        # is running or no DB found — the manual button remains for those cases).
         self._auto_update_serato_for_track(track)
         name = f"{track.artist} - {track.title}".strip(" -")
         self.statusBar().showMessage(tr("edit_saved_ok", name=name))
+
+    def _hide_editing_row(self, row, track, table):
+        """Hide a row from the table (the old 'Save' button is now 'Hide').
+        Removes the row visually — the track stays in the library, just not in
+        this list. For accordion group tables, also updates the group data +
+        header count."""
+        # Stop the player if it's on this row.
+        if getattr(self, "_player_active_widget", None):
+            try:
+                pw = self._player_active_widget
+                if pw and pw.row == row:
+                    self._player_stop_current()
+            except Exception:
+                pass
+        # Remove the row from the table.
+        table.removeRow(row)
+        # Update row_tracks / group data.
+        if table is self.editing_table:
+            rt = getattr(self, "_row_tracks", [])
+            if row < len(rt):
+                rt.pop(row)
+                self._row_tracks = rt
+            if hasattr(self, "_row_tracks") and not self._row_tracks:
+                for btn in (self._btn_edit_save_all, self._btn_edit_replace,
+                            self._btn_edit_copy, self._btn_update_serato):
+                    btn.setEnabled(False)
+        elif hasattr(table, "_dup_group_data"):
+            g = table._dup_group_data
+            # Find and remove the track from the group's track list.
+            g["tracks"] = [(t, s) for (t, s) in g["tracks"] if t is not track]
+            g["count"] = len(g["tracks"])
+            # Update the header count.
+            content = getattr(table, "_dup_content", None)
+            if content:
+                hdr = getattr(content, "_dup_header", None)
+                if hdr:
+                    ttl = g["representative_title"] or "(?)"
+                    checked = hdr.isChecked()
+                    arrow = "▼" if checked else "▶"
+                    hdr.setText(f"{arrow}  {ttl}   ({g['count']})")
+            # If group is now empty, remove it.
+            if g["count"] == 0:
+                gw = content.parentWidget() if content else None
+                if gw is not None:
+                    gw.setParent(None)
+                    gw.deleteLater()
+        self.statusBar().showMessage(f"Row hidden ({track.title or '?'})")
+
+    def _on_editing_cell_changed(self, item):
+        """Auto-save when a user edits a cell and presses Enter / clicks away.
+        Connected to itemChanged on the editing tables. Uses _suppress_auto_save
+        to ignore programmatic changes during populate."""
+        if getattr(self, "_suppress_auto_save", False):
+            return
+        table = item.tableWidget() if hasattr(item, "tableWidget") else None
+        if table is None:
+            return
+        row = item.row()
+        # Find the track for this row.
+        track = None
+        if table is self.editing_table:
+            rt = getattr(self, "_row_tracks", [])
+            if row < len(rt):
+                track = rt[row]
+        elif hasattr(table, "_dup_group_data"):
+            g = table._dup_group_data
+            if row < len(g["tracks"]):
+                track = g["tracks"][row][0]
+        if track is None:
+            return
+        # Only auto-save for editable columns.
+        col = item.column()
+        if col not in E_EDITABLE_COLS:
+            return
+        # Auto-save (write tags + update Serato). Suppress itemChanged during
+        # the save to avoid recursive triggers.
+        self._suppress_auto_save = True
+        try:
+            ok, msg = self._write_editing_row(row, track, table)
+            if ok:
+                self._save_editing_cache()
+                self._auto_update_serato_for_track(track)
+                # Highlight the row as saved.
+                color = QColor("#1a3325" if ui_theme.is_dark() else "#eafaf1")
+                for c in (E_COL_FILE,) + E_EDITABLE_COLS:
+                    it = table.item(row, c)
+                    if it is not None:
+                        it.setBackground(color)
+        except Exception as e:
+            self._logger.warning("Auto-save failed: %s", e)
+        finally:
+            self._suppress_auto_save = False
 
     def _auto_update_serato_for_track(self, track):
         """Update Serato's database V2 for a single track after a row save.
