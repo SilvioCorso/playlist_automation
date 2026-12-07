@@ -2907,11 +2907,44 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._logger.warning("Failed to remove dup group widget: %s", e)
 
+    def _auto_save_in_progress(self, item=None):
+        """True while an auto-save (triggered by itemChanged) is running.
+
+        Implemented as a count rather than a plain bool so re-entrant calls
+        (itemChanged fired synchronously by setBackground inside the save) can
+        be detected even when _suppress_auto_save was already True on entry
+        (e.g. during populate): the count is bumped on entry and dropped on
+        exit, and any itemChanged that arrives while the count > 0 is ignored.
+        """
+        return getattr(self, "_auto_save_count", 0) > 0
+
     def _on_editing_cell_changed(self, item):
         """Auto-save when a user edits a cell and presses Enter / clicks away.
-        Connected to itemChanged on the editing tables. Uses _suppress_auto_save
-        to ignore programmatic changes during populate."""
+        Connected to itemChanged on the editing tables.
+
+        GUARD (three layers, all required — the boolean flag alone was NOT
+        enough and caused an infinite auto-save loop that crashed the app):
+          1) _suppress_auto_save            — set during populate / programmatic
+                                               item changes.
+          2) _auto_save_count > 0           — set during the save itself, so a
+                                               re-entrant itemChanged (fired by
+                                               setBackground in _write_editing_row)
+                                               is ignored even if it arrives via
+                                               a deferred/queued emission AFTER
+                                               the boolean flag was cleared.
+          3) table.blockSignals(True)       — blocks itemChanged at the source
+                                               for the whole save duration so
+                                               setBackground cannot re-emit it at
+                                               all (synchronous OR queued).
+        Without all three, _write_editing_row's setBackground(item) fired
+        itemChanged again, which (once _suppress_auto_save was cleared in the
+        finally) re-triggered a full save -> setBackground -> itemChanged -> ...
+        Each iteration wrote the 5726-track cache + a Serato DB backup, so the
+        loop flooded the disk with backups and crashed the program.
+        """
         if getattr(self, "_suppress_auto_save", False):
+            return
+        if self._auto_save_in_progress(item):
             return
         table = item.tableWidget() if hasattr(item, "tableWidget") else None
         if table is None:
@@ -2933,24 +2966,28 @@ class MainWindow(QMainWindow):
         col = item.column()
         if col not in E_EDITABLE_COLS:
             return
-        # Auto-save (write tags + update Serato). Suppress itemChanged during
-        # the save to avoid recursive triggers.
+        # Auto-save (write tags + update Serato). Block itemChanged on the table
+        # for the whole duration so setBackground (called inside
+        # _write_editing_row to highlight the saved row) cannot re-fire this
+        # slot — neither synchronously nor via a deferred emission.
+        self._auto_save_count = getattr(self, "_auto_save_count", 0) + 1
         self._suppress_auto_save = True
+        was_blocked = table.blockSignals(True)
         try:
             ok, msg = self._write_editing_row(row, track, table)
             if ok:
                 self._save_editing_cache()
                 self._auto_update_serato_for_track(track)
-                # Highlight the row as saved.
-                color = QColor("#1a3325" if ui_theme.is_dark() else "#eafaf1")
-                for c in (E_COL_FILE,) + E_EDITABLE_COLS:
-                    it = table.item(row, c)
-                    if it is not None:
-                        it.setBackground(color)
+                # NOTE: the saved-row highlight is already applied inside
+                # _write_editing_row (it calls setBackground on the editable
+                # columns). Do NOT set it again here — a second setBackground
+                # would only add another itemChanged emission to suppress.
         except Exception as e:
             self._logger.warning("Auto-save failed: %s", e)
         finally:
+            table.blockSignals(was_blocked)
             self._suppress_auto_save = False
+            self._auto_save_count = getattr(self, "_auto_save_count", 1) - 1
 
     def _auto_update_serato_for_track(self, track):
         """Update Serato's database V2 for a single track after a row save.
