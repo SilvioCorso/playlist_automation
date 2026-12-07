@@ -2485,6 +2485,14 @@ class MainWindow(QMainWindow):
             self._row_tracks = [e["track"] for e in entries]
         saved = getattr(self, "_editing_saved_paths", set())
         saved_hex = "#1a3325" if self._is_dark_theme() else "#eafaf1"
+        # Block itemChanged for the whole populate: every setItem / setText
+        # below would otherwise emit itemChanged, and a DEFERRED (queued)
+        # emission landing AFTER _suppress_auto_save is cleared at the end of
+        # this method would re-enter _on_editing_cell_changed and kick off the
+        # save -> setBackground -> itemChanged -> ... infinite loop that
+        # crashed the app. Blocking at the source means no itemChanged is
+        # emitted at all (not now, not later) for the programmatic populate.
+        _pop_was_blocked = table.blockSignals(True)
 
         for row, entry in enumerate(entries):
             track = entry["track"]
@@ -2595,6 +2603,11 @@ class MainWindow(QMainWindow):
             self._btn_edit_copy.setEnabled(has_rows)
             self._btn_update_serato.setEnabled(has_rows)
             self.editing_status.setText(tr("edit_status_count", count=len(entries)))
+        # Restore signals FIRST (so the table is live again for the user's next
+        # edit), THEN clear the suppress flag. Any itemChanged that was blocked
+        # during populate is gone (blockSignals suppresses at the source — no
+        # deferred emission survives the unblock).
+        table.blockSignals(_pop_was_blocked)
         # Re-enable auto-save after population.
         self._suppress_auto_save = False
 
@@ -2799,10 +2812,21 @@ class MainWindow(QMainWindow):
 
         table = table or self.editing_table
         color = QColor("#1a3325" if self._is_dark_theme() else "#eafaf1")
-        for col in (E_COL_FILE,) + E_EDITABLE_COLS:
-            it = table.item(row, col)
-            if it is not None:
-                it.setBackground(color)
+        # Block itemChanged on the table while setting the saved-row highlight:
+        # setBackground -> item.setData(BackgroundRole) -> the table emits
+        # itemChanged, which (via _on_editing_cell_changed) would re-trigger a
+        # full save -> setBackground -> itemChanged -> ... infinite loop that
+        # crashed the app. Blocking here protects EVERY caller of
+        # _write_editing_row (auto-save, Save-All, the old per-row confirm),
+        # not just the auto-save path.
+        was_blocked = table.blockSignals(True)
+        try:
+            for col in (E_COL_FILE,) + E_EDITABLE_COLS:
+                it = table.item(row, col)
+                if it is not None:
+                    it.setBackground(color)
+        finally:
+            table.blockSignals(was_blocked)
         return (True, msg)
 
     def _save_editing_cache(self):
