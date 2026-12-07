@@ -587,6 +587,9 @@ class MainWindow(QMainWindow):
             self._fs_menu.addAction(tr("btn_duplicates"), self._find_duplicates)
             self._fs_menu.addAction(tr("btn_duplicates_advanced"), self._find_advanced_duplicates)
             self._fs_menu.addSeparator()
+            self._fs_menu.addAction(tr("sort_acc_asc"), lambda: self._sort_accordion_groups(True))
+            self._fs_menu.addAction(tr("sort_acc_desc"), lambda: self._sort_accordion_groups(False))
+            self._fs_menu.addSeparator()
             self._fs_menu.addAction(tr("edit_save_all_btn"), self._editing_save_all)
             self._fs_menu.addAction(tr("edit_update_serato_btn"), self._update_serato_database)
             self._fs_menu.addAction(tr("edit_replace_btn"), self._editing_replace)
@@ -2112,6 +2115,43 @@ class MainWindow(QMainWindow):
         self._btn_update_serato.setEnabled(True)
         self.tabs.setTabEnabled(2, True)
         self.tabs.setCurrentIndex(2)
+
+    def _sort_accordion_groups(self, ascending: bool):
+        """Sort the accordion group widgets by their representative title
+        (the text on the header button) in ascending or descending order.
+        Operates in-place by removing + re-inserting the group widgets in
+        the accordion layout (before the trailing stretch)."""
+        vlay = self._dup_accordion_vlayout
+        # Collect group widgets (skip the trailing stretch item).
+        group_widgets = []
+        for i in range(vlay.count() - 1):  # last item is the stretch
+            item = vlay.itemAt(i)
+            w = item.widget() if item else None
+            if w is not None:
+                group_widgets.append(w)
+        if len(group_widgets) < 2:
+            return
+        # Extract the title from each group's header button (the QPushButton
+        # is the first widget in the group's layout). The text starts with
+        # an arrow (▶/▼) + title + (count); strip the arrow.
+        def title_key(w):
+            try:
+                hdr = w.layout().itemAt(0).widget()
+                txt = hdr.text()
+                # Strip the leading arrow (▶ or ▼) + spaces.
+                for arrow in ("\u25B6 ", "\u25BC ", "\u25B6", "\u25BC"):
+                    if txt.startswith(arrow):
+                        txt = txt[len(arrow):].strip()
+                        break
+                return txt.lower()
+            except Exception:
+                return ""
+        group_widgets.sort(key=title_key, reverse=not ascending)
+        # Remove all group widgets from the layout, then re-insert in order.
+        for w in group_widgets:
+            vlay.removeWidget(w)
+        for w in group_widgets:
+            vlay.insertWidget(vlay.count() - 1, w)  # before the stretch
 
     def _clear_duplicate_accordion(self):
         """Remove all group widgets from the accordion container.
