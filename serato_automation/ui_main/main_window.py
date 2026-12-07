@@ -2810,8 +2810,18 @@ class MainWindow(QMainWindow):
     def _hide_editing_row(self, row, track, table):
         """Hide a row from the table (the old 'Save' button is now 'Hide').
         Removes the row visually — the track stays in the library, just not in
-        this list. For accordion group tables, also updates the group data +
-        header count."""
+        this list.
+
+        For accordion group tables the group data is updated and then:
+          * if the hidden row was the LAST one (count -> 0) the whole accordion
+            group widget is removed (header + content + table), so no empty
+            "(0)" group is left behind;
+          * otherwise the group table is REBUILT with the remaining tracks so
+            every remaining Hide/Delete button keeps a fresh row index. A plain
+            removeRow would shift the rows down but leave the buttons carrying
+            the old captured index, so the next Hide would target the wrong
+            visual row.
+        """
         # Stop the player if it's on this row.
         if getattr(self, "_player_active_widget", None):
             try:
@@ -2820,10 +2830,9 @@ class MainWindow(QMainWindow):
                     self._player_stop_current()
             except Exception:
                 pass
-        # Remove the row from the table.
-        table.removeRow(row)
-        # Update row_tracks / group data.
         if table is self.editing_table:
+            # Flat editing table: just remove the row + update _row_tracks.
+            table.removeRow(row)
             rt = getattr(self, "_row_tracks", [])
             if row < len(rt):
                 rt.pop(row)
@@ -2834,25 +2843,51 @@ class MainWindow(QMainWindow):
                     btn.setEnabled(False)
         elif hasattr(table, "_dup_group_data"):
             g = table._dup_group_data
-            # Find and remove the track from the group's track list.
+            # Remove the hidden track from the group's data.
             g["tracks"] = [(t, s) for (t, s) in g["tracks"] if t is not track]
             g["count"] = len(g["tracks"])
-            # Update the header count.
-            content = getattr(table, "_dup_content", None)
-            if content:
-                hdr = getattr(content, "_dup_header", None)
-                if hdr:
-                    ttl = g["representative_title"] or "(?)"
-                    checked = hdr.isChecked()
-                    arrow = "▼" if checked else "▶"
-                    hdr.setText(f"{arrow}  {ttl}   ({g['count']})")
-            # If group is now empty, remove it.
             if g["count"] == 0:
-                gw = content.parentWidget() if content else None
-                if gw is not None:
-                    gw.setParent(None)
-                    gw.deleteLater()
+                # Last row hidden -> remove the whole accordion group widget +
+                # clean up the tracking list (otherwise _dup_group_tables keeps
+                # a reference to the destroyed table and a later
+                # _on_editing_cols_changed / _all_editing_tables probe raises
+                # RuntimeError against the dead C++ object).
+                self._remove_dup_group_for_table(table)
+            else:
+                # Rebuild the group table so the remaining rows' Hide/Delete
+                # buttons keep fresh row indices (same path as a delete).
+                self._rebuild_dup_group_after_delete(table, track)
         self.statusBar().showMessage(f"Row hidden ({track.title or '?'})")
+
+    def _remove_dup_group_for_table(self, table):
+        """Remove an accordion group widget (header + content + table) from the
+        accordion and clean up all tracking state.
+
+        Used when hiding the LAST row of a group: the group has no duplicates
+        left, so the whole accordion entry is removed. Stops the column-layout
+        timer + drops the table from _dup_group_tables BEFORE deleting the
+        widget so no deferred slot can fire against the dead C++ object.
+        """
+        try:
+            content = getattr(table, "_dup_content", None)
+            gw = content.parentWidget() if content is not None else None
+            # Stop the column-layout timer so it can't fire against the table
+            # we're about to destroy.
+            if hasattr(self, "_editing_cols_timer"):
+                try:
+                    self._editing_cols_timer.stop()
+                except Exception:
+                    pass
+            self._editing_cols_source = None
+            # Drop the table from the tracked list.
+            if hasattr(self, "_dup_group_tables"):
+                self._dup_group_tables = [t for t in self._dup_group_tables
+                                          if t is not table]
+            if gw is not None:
+                gw.setParent(None)
+                gw.deleteLater()
+        except Exception as e:
+            self._logger.warning("Failed to remove dup group widget: %s", e)
 
     def _on_editing_cell_changed(self, item):
         """Auto-save when a user edits a cell and presses Enter / clicks away.
