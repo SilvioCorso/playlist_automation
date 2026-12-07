@@ -1226,7 +1226,13 @@ class LibraryReader:
 
         audio = MP4(filepath)
         for f, val in fields.items():
-            audio[LibraryReader._MP4_TAG_MAP[f]] = [val]
+            tag = LibraryReader._MP4_TAG_MAP[f]
+            if tag.startswith("----:"):
+                # Freeform atoms require BYTES values, not str — passing a str
+                # causes "can't concat str to bytes" inside mutagen.
+                audio[tag] = [val.encode('utf-8') if isinstance(val, str) else val]
+            else:
+                audio[tag] = [val]
         audio.save()
         return (True, "Tag aggiornati")
 
