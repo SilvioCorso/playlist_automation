@@ -35,6 +35,69 @@ _EXCLUDED_SCAN_DIRS = frozenset({
 })
 
 
+def _clean_tag_str(val) -> str:
+    """Convert a raw tag value into a clean display string.
+
+    Tag values from mutagen can be:
+      * ``str``                  -> returned as-is (stripped)
+      * ``bytes``                -> decoded utf-8 (fallback latin-1)
+      * ASF ``ASFByteArrayAttribute`` /
+        ``ASFGUIDAttribute``     -> their ``__str__`` is
+        ``"[binary data (N bytes)]"`` -> unwrap ``.value`` (bytes) and decode,
+        or discard if not decodable text
+      * int / float (tmpo, BPM)  -> ``str(val)``
+
+    Also discards any ``"[binary data...]"`` placeholder that slipped through via
+    a previous ``str()`` call (e.g. a stale JSON cache row), and recovers text
+    from a stray ``"b'...'"`` bytes-repr so MP4 freeform atoms (which mutagen
+    returns as ``bytes``) display as text instead of ``b'128'``.
+    """
+    if val is None:
+        return ""
+    # Unwrap mutagen attribute objects (ASF / others) that carry a .value.
+    if not isinstance(val, (str, bytes, int, float, bool)):
+        inner = getattr(val, 'value', None)
+        if isinstance(inner, bytes):
+            return _decode_bytes_or_discard(inner)
+        if isinstance(inner, str):
+            return inner.strip()
+        # object without a usable .value -> fall through to str()
+    # bytes -> decode
+    if isinstance(val, bytes):
+        return _decode_bytes_or_discard(val)
+    s = val if isinstance(val, str) else str(val)
+    # Discard "[binary data (N bytes)]" placeholders (mutagen ASF __str__).
+    if s.startswith("[binary data"):
+        return ""
+    # Recover text from a stray bytes repr like  b'128'  ->  128
+    # (happens when str() was called on bytes elsewhere).
+    if len(s) >= 3 and s[:2] == "b'" and s[-1] == "'":
+        inner = s[2:-1]
+        if '\x00' not in inner and len(inner) <= 500:
+            return inner.strip()
+        return ""
+    return s.strip()
+
+
+def _decode_bytes_or_discard(b: bytes) -> str:
+    """Decode bytes to text; discard the result if it looks like binary garbage
+    (null bytes or a high ratio of non-printable control chars)."""
+    try:
+        s = b.decode('utf-8')
+    except UnicodeDecodeError:
+        try:
+            s = b.decode('latin-1')
+        except Exception:
+            return ""
+    if '\x00' in s:
+        return ""
+    if s:
+        ctrl = sum(1 for c in s if ord(c) < 32 and c not in '\t\n\r')
+        if ctrl / len(s) > 0.30:
+            return ""
+    return s.strip()
+
+
 @dataclass
 class LibraryTrack:
     """Represents a single track in the music library."""
@@ -382,6 +445,19 @@ class LibraryReader:
         if info['comment']:
             self._comment_found += 1
 
+        # Safety net: scrub any "[binary data...]" or "b'...'" placeholder that
+        # slipped through a str() call we missed (or that came from a tag type
+        # we don't explicitly handle). Runs on EVERY track so a binary blob can
+        # never reach the UI / cache / Serato DB.
+        _text_fields = ('title', 'artist', 'album', 'genre', 'bpm', 'key',
+                        'comment', 'label', 'composer', 'year')
+        for _f in _text_fields:
+            _v = info.get(_f, '')
+            if isinstance(_v, str) and (_v.startswith("[binary data")
+                                        or (_v[:2] == "b'" and _v[-1:] == "'"
+                                            and len(_v) >= 3)):
+                info[_f] = _clean_tag_str(_v)
+
         # Log details for first 30 files or files with BPM/Key/Comment
         if log_detail or info['bpm'] or info['key'] or info['comment']:
             logger.info(
@@ -465,7 +541,7 @@ class LibraryReader:
         # STEP 6b: Label (TPUB = publisher/label in ID3)
         try:
             if 'TPUB' in raw_id3:
-                info['label'] = str(raw_id3['TPUB']).strip()
+                info['label'] = _clean_tag_str(raw_id3['TPUB'])
         except Exception:
             pass
 
@@ -498,7 +574,7 @@ class LibraryReader:
             for tag in ['bpm', 'BPM']:
                 if tag in audio:
                     try:
-                        info['bpm'] = str(audio[tag][0]).strip()
+                        info['bpm'] = _clean_tag_str(audio[tag][0])
                         break
                     except (IndexError, AttributeError):
                         pass
@@ -507,7 +583,7 @@ class LibraryReader:
             for tag in ['initialkey', 'INITIALKEY', 'KEY', 'key']:
                 if tag in audio:
                     try:
-                        info['key'] = str(audio[tag][0]).strip()
+                        info['key'] = _clean_tag_str(audio[tag][0])
                         break
                     except (IndexError, AttributeError):
                         pass
@@ -516,7 +592,7 @@ class LibraryReader:
             for tag in ['description', 'comment', 'COMMENT']:
                 if tag in audio:
                     try:
-                        info['comment'] = str(audio[tag][0]).strip()
+                        info['comment'] = _clean_tag_str(audio[tag][0])
                         break
                     except (IndexError, AttributeError):
                         pass
@@ -526,7 +602,7 @@ class LibraryReader:
             for tag in ['label', 'LABEL', 'publisher', 'PUBLISHER']:
                 if tag in audio:
                     try:
-                        info['label'] = str(audio[tag][0]).strip()
+                        info['label'] = _clean_tag_str(audio[tag][0])
                         break
                     except (IndexError, AttributeError):
                         pass
@@ -535,7 +611,7 @@ class LibraryReader:
             for tag in ['composer', 'COMPOSER']:
                 if tag in audio:
                     try:
-                        info['composer'] = str(audio[tag][0]).strip()
+                        info['composer'] = _clean_tag_str(audio[tag][0])
                         break
                     except (IndexError, AttributeError):
                         pass
@@ -565,14 +641,14 @@ class LibraryReader:
         if not info['bpm']:
             if 'tmpo' in audio:
                 try:
-                    info['bpm'] = str(audio['tmpo'][0]).strip()
+                    info['bpm'] = _clean_tag_str(audio['tmpo'][0])
                 except (IndexError, AttributeError):
                     pass
             if not info['bpm']:
                 for tag in ['----:com.apple.iTunes:BPM', '----:com.apple.iTunes:bpm']:
                     if tag in audio:
                         try:
-                            info['bpm'] = str(audio[tag][0]).strip()
+                            info['bpm'] = _clean_tag_str(audio[tag][0])
                             break
                         except (IndexError, AttributeError):
                             pass
@@ -583,7 +659,7 @@ class LibraryReader:
                         '----:com.apple.iTunes:KEY']:
                 if tag in audio:
                     try:
-                        info['key'] = str(audio[tag][0]).strip()
+                        info['key'] = _clean_tag_str(audio[tag][0])
                         break
                     except (IndexError, AttributeError):
                         pass
@@ -602,8 +678,8 @@ class LibraryReader:
         try:
             val = audio.get(key, [])
             if isinstance(val, list) and val:
-                return str(val[0])
-            return str(val) if val else ""
+                return _clean_tag_str(val[0])
+            return _clean_tag_str(val) if val else ""
         except (KeyError, TypeError, AttributeError):
             return ""
 
@@ -616,7 +692,7 @@ class LibraryReader:
             if frame_id in raw_id3:
                 frame = raw_id3[frame_id]
                 if frame.text:
-                    return str(frame.text[0]).strip()
+                    return _clean_tag_str(frame.text[0])
         except (IndexError, AttributeError, TypeError):
             pass
         return ""
@@ -734,9 +810,9 @@ class LibraryReader:
                                 try:
                                     val = riff_tags[key]
                                     if hasattr(val, 'text') and val.text:
-                                        info['title'] = str(val.text[0]).strip()
+                                        info['title'] = _clean_tag_str(val.text[0])
                                     else:
-                                        info['title'] = str(val).strip()
+                                        info['title'] = _clean_tag_str(val)
                                 except Exception:
                                     pass
                                 if info['title']:
@@ -747,9 +823,9 @@ class LibraryReader:
                                 try:
                                     val = riff_tags[key]
                                     if hasattr(val, 'text') and val.text:
-                                        info['artist'] = str(val.text[0]).strip()
+                                        info['artist'] = _clean_tag_str(val.text[0])
                                     else:
-                                        info['artist'] = str(val).strip()
+                                        info['artist'] = _clean_tag_str(val)
                                 except Exception:
                                     pass
                                 if info['artist']:
@@ -760,9 +836,9 @@ class LibraryReader:
                                 try:
                                     val = riff_tags[key]
                                     if hasattr(val, 'text') and val.text:
-                                        raw_bpm = str(val.text[0]).strip()
+                                        raw_bpm = _clean_tag_str(val.text[0])
                                     else:
-                                        raw_bpm = str(val).strip()
+                                        raw_bpm = _clean_tag_str(val)
                                     if raw_bpm:
                                         info['bpm'] = str(int(float(raw_bpm)))
                                 except Exception:
@@ -797,7 +873,7 @@ class LibraryReader:
                 if log_detail:
                     logger.info("  [#%d] BPM TBPM frame: type=%s text=%s", self._file_counter, type(frame).__name__, getattr(frame, 'text', 'NO_TEXT_ATTR'))
                 if frame.text:
-                    raw_val = str(frame.text[0]).strip()
+                    raw_val = _clean_tag_str(frame.text[0])
                     if raw_val:
                         try:
                             bpm = str(int(float(raw_val)))
@@ -825,7 +901,7 @@ class LibraryReader:
                 if desc_lower not in ('bpm', 'tbpm', '@bpm', 'tempo'):
                     continue
                 try:
-                    text = str(frame.text[0]).strip() if frame.text else ''
+                    text = _clean_tag_str(frame.text[0]) if frame.text else ''
                     if text:
                         try:
                             bpm = str(int(float(text)))
@@ -867,7 +943,7 @@ class LibraryReader:
             if 'TKEY' in raw_id3:
                 frame = raw_id3['TKEY']
                 if frame.text:
-                    val = str(frame.text[0]).strip()
+                    val = _clean_tag_str(frame.text[0])
                     if val:
                         logger.info("  [#%d] Key found: '%s'", self._file_counter, val)
                         return val
@@ -881,7 +957,7 @@ class LibraryReader:
                 desc_lower = str(desc).lower()
                 if desc_lower in ('key', 'initial key', 'initialkey', 'tkey'):
                     try:
-                        text = str(frame.text[0]).strip() if frame.text else ''
+                        text = _clean_tag_str(frame.text[0]) if frame.text else ''
                         if text:
                             return text
                     except (IndexError, AttributeError, TypeError):
@@ -901,7 +977,7 @@ class LibraryReader:
             if 'COMM' in raw_id3:
                 frame = raw_id3['COMM']
                 if frame.text:
-                    text_parts = [str(t).strip() for t in frame.text if t]
+                    text_parts = [_clean_tag_str(t) for t in frame.text if t]
                     if text_parts:
                         val = ' '.join(text_parts)
                         if len(val) > 5:
@@ -917,7 +993,7 @@ class LibraryReader:
                 desc_lower = str(desc).lower()
                 if desc_lower in ('comment', 'comments', 'description'):
                     try:
-                        text = str(frame.text[0]).strip() if frame.text else ''
+                        text = _clean_tag_str(frame.text[0]) if frame.text else ''
                         if text:
                             return text
                     except (IndexError, AttributeError, TypeError):
@@ -939,7 +1015,7 @@ class LibraryReader:
                 frame = raw_id3['TCOM']
                 if frame.text:
                     # TCOM can have multiple values (list of composers)
-                    text_parts = [str(t).strip() for t in frame.text if t]
+                    text_parts = [_clean_tag_str(t) for t in frame.text if t]
                     if text_parts:
                         return ' / '.join(text_parts)
         except Exception:

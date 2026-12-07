@@ -20,12 +20,20 @@ from datetime import datetime
 from typing import List, Optional
 
 from .config import get_config_dir
-from .library_reader import LibraryTrack
+from .library_reader import LibraryTrack, _clean_tag_str
 
 logger = logging.getLogger("serato.cache")
 
 # Bump when the on-disk schema changes — old caches are ignored (full rescan).
 CACHE_SCHEMA_VERSION = 2
+
+# Text fields that may carry a stale "[binary data (N bytes)]" or "b'...'"
+# placeholder from an older build (before _clean_tag_str scrubbed tag reads).
+# Sanitized on load so the user sees clean text without a full rescan.
+_TEXT_CACHE_FIELDS = (
+    "title", "artist", "album", "genre", "bpm", "key",
+    "comment", "label", "composer", "year",
+)
 
 
 def get_cache_path(folder: str) -> str:
@@ -56,6 +64,14 @@ def _deserialize_tracks(data: list) -> List[LibraryTrack]:
         # keys from a newer schema are ignored, missing keys fall back to defaults).
         known = {f.name for f in __fields(LibraryTrack)}
         kwargs = {k: v for k, v in item.items() if k in known}
+        # Scrub stale "[binary data...]" / "b'...'" placeholders left over from
+        # an older build so the user sees clean text without a full rescan.
+        for _f in _TEXT_CACHE_FIELDS:
+            _v = kwargs.get(_f)
+            if isinstance(_v, str) and (_v.startswith("[binary data")
+                                        or (_v[:2] == "b'" and _v[-1:] == "'"
+                                            and len(_v) >= 3)):
+                kwargs[_f] = _clean_tag_str(_v)
         try:
             tracks.append(LibraryTrack(**kwargs))
         except TypeError:
