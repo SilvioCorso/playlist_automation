@@ -25,7 +25,7 @@ python --version
 echo.
 
 :: Create virtual environment
-echo [1/4] Creazione ambiente virtuale...
+echo [1/5] Creazione ambiente virtuale...
 if not exist "venv" (
     python -m venv venv
     if errorlevel 1 (
@@ -40,13 +40,14 @@ if not exist "venv" (
 echo.
 
 :: Activate virtual environment
-echo [2/4] Attivazione ambiente virtuale...
+echo [2/5] Attivazione ambiente virtuale...
 call venv\Scripts\activate.bat
 echo [OK] Ambiente virtuale attivato.
 echo.
 
-:: Install core dependencies
-echo [3/4] Installazione dipendenze core...
+:: Install core dependencies (Playwright is now CORE: needed for Spotify
+:: >100-track pagination fallback AND Amazon Music import)
+echo [3/5] Installazione dipendenze core (PySide6, mutagen, Playwright)...
 python -m pip install --upgrade pip --quiet 2>nul
 pip install -r requirements.txt
 if errorlevel 1 (
@@ -60,22 +61,26 @@ if errorlevel 1 (
 )
 echo.
 
-:: Optional: Amazon Music import (Playwright + Chromium, ~400 MB)
-echo [4/4] Import da Amazon Music (opzionale, richiede ~400 MB)?
-set /p WANT_AMAZON="Vuoi abilitare l'import da Amazon Music? [s/N]: "
-if /i "%WANT_AMAZON%"=="s" (
-    echo Installazione Playwright + Chromium...
-    pip install -r requirements-amazon.txt
-    python -m playwright install chromium
-    if errorlevel 1 (
-        echo [AVVISO] Installazione di Playwright Chromium non riuscita.
-        echo L'import da YouTube e Spotify continuera a funzionare.
-        echo Per riprovare: venv\Scripts\activate ^&^& playwright install chromium
-    ) else (
-        echo [OK] Import da Amazon Music abilitato.
-    )
+:: Install Chromium browser binary for Playwright (~150 MB).
+:: Required for: Spotify playlists with >100 tracks (pagination fallback)
+:: AND Amazon Music import. Non-fatal if it fails — YouTube + Spotify
+:: <=100 tracks still work via urllib.
+echo [4/5] Installazione browser Chromium per Playwright (~150 MB)...
+python -m playwright install chromium
+if errorlevel 1 (
+    echo [AVVISO] Installazione di Chromium non riuscita.
+    echo L'import da YouTube e le playlist Spotify <=100 brani continuera a funzionare.
+    echo Per riprovare: venv\Scripts\activate ^&^& playwright install chromium
 ) else (
-    echo [OK] Salto Amazon Music. YouTube e Spotify rimangono disponibili.
+    echo [OK] Chromium installato — Spotify >100 brani e Amazon Music abilitati.
+)
+echo.
+
+:: Verify everything imports
+echo [5/5] Verifica installazione...
+python -c "import PySide6, rapidfuzz, mutagen, send2trash, playwright; print('[OK] Tutte le dipendenze sono installate.')" 2>nul
+if errorlevel 1 (
+    echo [AVVISO] Alcune dipendenze non risultano importabili. Controlla i messaggi sopra.
 )
 echo.
 

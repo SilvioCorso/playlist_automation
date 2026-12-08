@@ -1,7 +1,11 @@
-# Serato Playlist Automation — core dependencies (~60 MB)
-# Install with:  pip install -r requirements.txt
+# Serato Playlist Automation — core dependencies
+# Playwright is now a CORE dep: it is required for the Spotify >100-track
+# pagination fallback AND for Amazon Music import. The Chromium browser
+# binary (~150 MB) is installed separately after pip install via:
+#   python -m playwright install chromium
 PySide6>=6.6.0
 rapidfuzz>=3.0.0
 mutagen>=1.47.0
 Send2Trash>=1.8.0
 certifi>=2024.0.0
+playwright>=1.40.0

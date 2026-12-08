@@ -916,8 +916,24 @@ class MainWindow(QMainWindow):
         self.match_progress = QProgressBar()
         self.match_progress.setVisible(False)
         match_row.addWidget(self.match_progress)
+
+        # Live row counter — shows how many non-empty lines are in the
+        # playlist_input box, so the user gets immediate feedback that an
+        # import (or manual paste) landed the expected number of tracks
+        # (e.g. 125 vs a truncated 100). Updates on every textChanged.
+        self._playlist_row_counter = QLabel(tr("playlist_row_count_empty"))
+        self._playlist_row_counter.setStyleSheet(
+            "color: #1e8449; font-size: 11px; font-weight: bold;"
+            " padding: 2px 10px;"
+        )
+        match_row.addWidget(self._playlist_row_counter)
+
         match_row.addStretch()
         pl_layout.addLayout(match_row)
+
+        # Update the counter live as the user types / pastes / imports.
+        self.playlist_input.textChanged.connect(self._update_playlist_row_count)
+        self._update_playlist_row_count()
 
         _i = tabs.addTab(playlist_tab, tr("tab_playlist"))
         tabs.setTabToolTip(_i, tr("tab_playlist_tt"))
@@ -1944,6 +1960,29 @@ class MainWindow(QMainWindow):
         self.match_results = []
         self._update_action_buttons(False)
         self.tabs.setTabEnabled(1, False)
+
+    def _update_playlist_row_count(self):
+        """Live-update the row counter under the playlist_input box.
+
+        Counts non-empty lines (stripped) so blank separators from a paste /
+        import don't inflate the number. Gives the user immediate feedback
+        that an import landed the expected track count (e.g. 125 vs a
+        truncated 100).
+        """
+        if not hasattr(self, "_playlist_row_counter"):
+            return
+        text = self.playlist_input.toPlainText() if hasattr(self, "playlist_input") else ""
+        count = sum(1 for ln in text.splitlines() if ln.strip())
+        if count:
+            self._playlist_row_counter.setText(tr("playlist_row_count", count=count))
+            self._playlist_row_counter.setStyleSheet(
+                "color: #1e8449; font-size: 11px; font-weight: bold; padding: 2px 10px;"
+            )
+        else:
+            self._playlist_row_counter.setText(tr("playlist_row_count_empty"))
+            self._playlist_row_counter.setStyleSheet(
+                "color: #7f8c8d; font-size: 11px; font-weight: bold; padding: 2px 10px;"
+            )
 
     def _import_from_url(self):
         dialog = ImportUrlDialog(self)

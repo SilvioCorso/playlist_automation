@@ -10,9 +10,17 @@ if _project_root not in sys.path:
 
 
 def check_dependencies():
-    """Return a list of missing required dependencies (empty = all OK)."""
+    """Return a list of missing required dependencies (empty = all OK).
+
+    Playwright is checked too: it is a core dep (Spotify >100-track
+    pagination fallback + Amazon Music import both need it). The Chromium
+    browser binary is installed separately via
+    `python -m playwright install chromium` — we cannot check for it here
+    without launching a browser, so only the Python package is verified.
+    """
     missing = []
-    for module_name in ("PySide6", "rapidfuzz", "mutagen", "send2trash"):
+    for module_name in ("PySide6", "rapidfuzz", "mutagen", "send2trash",
+                        "playwright"):
         try:
             __import__(module_name)
         except ImportError:
@@ -39,7 +47,7 @@ def main():
         print()
         print("Oppure installa manualmente con:")
         print(f"  pip install -r requirements.txt")
-        print("  python -m playwright install chromium")
+        print("  python -m playwright install chromium  (browser per Spotify >100 brani / Amazon)")
         print()
         try:
             input("Premi Invio per uscire...")

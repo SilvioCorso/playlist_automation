@@ -29,7 +29,7 @@ python --version
 echo.
 
 :: Create virtual environment
-echo [1/3] Creazione ambiente virtuale...
+echo [1/4] Creazione ambiente virtuale...
 if not exist "venv" (
     python -m venv venv
     if errorlevel 1 (
@@ -44,16 +44,32 @@ if not exist "venv" (
 echo.
 
 :: Activate virtual environment
-echo [2/3] Attivazione ambiente virtuale...
+echo [2/4] Attivazione ambiente virtuale...
 call venv\Scripts\activate.bat
 echo [OK] Ambiente virtuale attivato.
 echo.
 
-:: Install/upgrade dependencies
-echo [3/3] Installazione dipendenze...
+:: Install/upgrade dependencies (includes Playwright — core dep)
+echo [3/4] Installazione dipendenze (PySide6, mutagen, Playwright)...
 python -m pip install --upgrade pip --quiet 2>nul
 pip install -r requirements.txt --quiet 2>nul
 echo [OK] Dipendenze installate.
+echo.
+
+:: Install Chromium binary for Playwright if missing (Spotify >100 + Amazon)
+echo [4/4] Verifica browser Chromium per Playwright...
+python -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(headless=True); b.close(); p.stop()" 2>nul
+if errorlevel 1 (
+    echo Installazione Chromium (~150 MB)...
+    python -m playwright install chromium 2>nul
+    if errorlevel 1 (
+        echo [AVVISO] Chromium non installato. Spotify >100 brani e Amazon non disponibili.
+    ) else (
+        echo [OK] Chromium installato.
+    )
+) else (
+    echo [OK] Chromium gia disponibile.
+)
 echo.
 
 echo ======================================
