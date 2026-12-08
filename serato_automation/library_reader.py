@@ -27,6 +27,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logger = logging.getLogger('serato.library')
 
+# Module-level mutagen imports — hoisted out of _extract_metadata (which ran
+# these 4 imports PER FILE, ~10k wasted import calls on a 10k-file library).
+# _MUTAGEN_AVAILABLE gates the per-format extractors; if mutagen isn't
+# installed they degrade gracefully (filename-only fallback).
+try:
+    from mutagen import File as MutagenFile
+    from mutagen.easyid3 import EasyID3
+    from mutagen.mp4 import MP4
+    from mutagen.flac import FLAC
+    from mutagen.id3 import ID3
+    _MUTAGEN_AVAILABLE = True
+except ImportError:
+    _MUTAGEN_AVAILABLE = False
+
 # Directory names to skip while scanning (OS trash + system folders). Compared
 # case-insensitively; '.trash*' prefixes are handled separately.
 _EXCLUDED_SCAN_DIRS = frozenset({
@@ -392,10 +406,11 @@ class LibraryReader:
         log_detail = self._file_counter <= 30  # Log details for first 30 files
 
         try:
-            from mutagen import File as MutagenFile
-            from mutagen.easyid3 import EasyID3
-            from mutagen.mp4 import MP4
-            from mutagen.flac import FLAC
+            if not _MUTAGEN_AVAILABLE:
+                raise ImportError("mutagen")
+            # Mutagen imports are module-level now (hoisted for perf); just
+            # reference them. The local names are kept so the rest of the
+            # function body doesn't change.
         except ImportError:
             logger.warning("mutagen NON INSTALLATO! Metadati BPM/Key non disponibili.")
             return LibraryTrack(
@@ -541,7 +556,12 @@ class LibraryReader:
         # STEP 6b: Label (TPUB = publisher/label in ID3)
         try:
             if 'TPUB' in raw_id3:
-                info['label'] = _clean_tag_str(raw_id3['TPUB'])
+                # Read via _read_id3_text (handles frame.text[0]) — NOT
+                # _clean_tag_str(raw_id3['TPUB']) which would pass the frame
+                # OBJECT. str(frame) on a multi-value TPUB returns 'A\x00B'
+                # (NUL-joined), injecting a NUL byte into the label that
+                # breaks the JSON cache + Serato DB writes.
+                info['label'] = self._read_id3_text(raw_id3, 'TPUB')
         except Exception:
             pass
 

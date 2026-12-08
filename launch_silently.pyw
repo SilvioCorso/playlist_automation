@@ -117,6 +117,88 @@ def _find_system_python():
     return None, []
 
 
+def _check_playwright_chromium(venv_py):
+    """Return True if the Playwright Python package AND the Chromium browser
+    binary are both installed and launchable.
+
+    This is the only reliable way to know the browser binary is present —
+    `playwright install chromium` downloads it outside site-packages, so an
+    import check alone is not enough. We try a headless launch and treat any
+    failure (ImportError, binary missing, crash) as 'not installed'.
+    """
+    try:
+        proc = subprocess.run(
+            [venv_py, "-c",
+             "from playwright.sync_api import sync_playwright;"
+             "p=sync_playwright().start();"
+             "b=p.chromium.launch(headless=True);"
+             "b.close(); p.stop()"],
+            capture_output=True, timeout=30,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _ensure_playwright_chromium(venv_py):
+    """Auto-install the Playwright Python package + Chromium browser binary
+    if either is missing. Non-fatal: returns True on success, False if the
+    install failed (the app still launches — YouTube + Spotify <=100 tracks
+    work without it).
+
+    Called on EVERY launch where the fast-path check detects a missing
+    Playwright/Chromium, so the user never has to install it manually.
+    """
+    # Already OK -> nothing to do.
+    if _check_playwright_chromium(venv_py):
+        return True
+
+    _msg_box(
+        "Componente aggiuntivo richiesto (Playwright / Chromium).\n\n"
+        "Verra' installato automaticamente (~150 MB).\n"
+        "E' necessario per l'import di playlist Spotify con piu di 100\n"
+        "brani e per Amazon Music.\n\n"
+        "L'installazione avviene una sola volta. Non chiudere questa\n"
+        "finestra.",
+        title="Installazione componente", kind="info",
+    )
+
+    # 1) Make sure the playwright Python package is installed (it is in
+    #    requirements.txt, but an older venv may predate it).
+    try:
+        subprocess.run(
+            [venv_py, "-m", "pip", "install", "--upgrade",
+             "playwright>=1.40.0"],
+            capture_output=True, timeout=300,
+        )
+    except Exception:
+        pass  # non-fatal — the chromium install below may still work.
+
+    # 2) Install the Chromium browser binary.
+    try:
+        subprocess.run(
+            [venv_py, "-m", "playwright", "install", "chromium"],
+            timeout=600,
+        )
+    except Exception:
+        pass  # non-fatal.
+
+    ok = _check_playwright_chromium(venv_py)
+    if not ok:
+        _msg_box(
+            "Installazione di Playwright/Chromium non riuscita.\n\n"
+            "L'applicazione si avvia comunque, ma l'import di playlist\n"
+            "Spotify con piu di 100 brani e Amazon Music non sara'\n"
+            "disponibile.\n\n"
+            "Per riprovare manualmente:\n"
+            "  venv\\Scripts\\activate\n"
+            "  pip install -r requirements.txt\n"
+            "  python -m playwright install chromium",
+            title="Avviso", kind="warn",
+        )
+    return ok
+
+
 def _run_streamed(cmd, cwd=None):
     """Run a subprocess and stream its output to stdout/stderr.
 
@@ -396,12 +478,15 @@ def _launch_app(venv_py):
 def main():
     # Fast path: virtualenv already exists and bootstrap completed.
     if os.path.exists(_BOOTSTRAP_MARKER) and os.path.exists(_VENV_PY):
-        # Sanity-check that the venv actually has the core deps (marker could
-        # be stale if the user deleted site-packages, or pulled a version that
-        # added a new core dep like certifi/send2trash).
+        # Sanity-check that the venv has the CORE deps (marker could be stale
+        # if the user deleted site-packages, or pulled a version that added a
+        # new core dep). Playwright is checked SEPARATELY below — a missing
+        # playwright should NOT trigger a full venv re-create, only a targeted
+        # pip+chromium install.
         try:
             check = subprocess.run(
-                [_VENV_PY, "-c", "import PySide6, rapidfuzz, mutagen, certifi, send2trash"],
+                [_VENV_PY, "-c",
+                 "import PySide6, rapidfuzz, mutagen, certifi, send2trash"],
                 capture_output=True, timeout=15,
             )
             venv_ready = (check.returncode == 0)
@@ -409,14 +494,20 @@ def main():
             venv_ready = False
 
         if venv_ready:
+            # Verify + auto-install Playwright/Chromium if missing (Spotify
+            # >100-track pagination + Amazon Music). Non-fatal.
+            _ensure_playwright_chromium(_VENV_PY)
             _launch_app(_VENV_PY)
             return
-        # else: marker is stale, fall through to full bootstrap
+        # else: core deps missing -> fall through to full bootstrap
 
     venv_py = _bootstrap()
     if not venv_py:
         sys.exit(1)
 
+    # First-boot bootstrap already installs chromium, but double-check it's
+    # really there (the install is non-fatal inside _bootstrap).
+    _ensure_playwright_chromium(venv_py)
     _launch_app(venv_py)
 
 

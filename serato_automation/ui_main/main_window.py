@@ -371,7 +371,16 @@ class MainWindow(QMainWindow):
                 pw.set_playing(False)
             elif state == QMediaPlayer.PlaybackState.StoppedState:
                 pw.set_playing(False)
-                pw.update_position(0, 0)
+                # Reset the slider to 0 on stop (a track that ended naturally
+                # leaves the slider at the end position, because
+                # pw.update_position(0, 0) early-returns when duration<=0).
+                # Keep the button ENABLED so the user can replay the track.
+                try:
+                    pw.slider.blockSignals(True)
+                    pw.slider.setValue(0)
+                    pw.slider.blockSignals(False)
+                except Exception:
+                    pass
         except Exception:
             self._safe_active_player_widget()  # widget destroyed mid-signal — clear
 
@@ -2835,9 +2844,10 @@ class MainWindow(QMainWindow):
         # For accordion tables, reorder rows in-place (swap cell contents).
         if table is self.editing_table:
             entries = self._capture_editing_entries()
-            entries.sort(key=lambda e: sort_key(rows.index(0)), reverse=not ascending)
-            # Re-sort entries by the same key
-            ordered = [entries[rows.index(r)] for r in range(len(entries))] if len(entries) == len(rows) else entries
+            # rows is the sorted list of original row indices; map back to the
+            # entries in that order. (The previous code used a constant sort
+            # key + a permuted re-index that did NOT sort the table.)
+            ordered = [entries[r] for r in rows] if len(entries) == len(rows) else entries
             self._populate_editing_entries(ordered)
         else:
             # Accordion table: reorder rows in-place by swapping all cell items.
@@ -3586,6 +3596,10 @@ class MainWindow(QMainWindow):
             result["payload"] = payload
             loop.quit()
         worker.done.connect(_on_done)
+        # Auto-cleanup the QThread C++ object when it finishes — otherwise each
+        # _run_busy call (Clean-Library, Find-Diff, Duplicates, Delete, Update-
+        # Serato) leaks a parentless QThread until app exit.
+        worker.finished.connect(worker.deleteLater)
         worker.start()
         loop.exec()          # pumps events while the worker runs → dialog animates
         worker.wait(5000)

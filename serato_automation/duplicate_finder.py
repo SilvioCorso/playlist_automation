@@ -165,10 +165,14 @@ def find_advanced_duplicates(
     # 2) Inverted index: token -> tracks whose norm_title CONTAINS that token.
     #    A substring must share every token with the superset, so we block on
     #    the RAREST token of each track's title to find candidate supersets.
+    #    Precompute the dash-segment set for every track ONCE (was recomputed
+    #    per candidate pair — O(N·R·S) with redundant _dup_norm calls).
     inv: Dict[str, List[int]] = defaultdict(list)
-    for i, (_t, nt) in enumerate(items):
+    segs_cache: List[set] = []
+    for i, (t, nt) in enumerate(items):
         for tok in set(_tokens(nt)):
             inv[tok].append(i)
+        segs_cache.append(_segments_normalized(t.title))
 
     # 3) Union-find; union i and j when norm_title(i) is a substring of
     #    norm_title(j) or vice versa (contiguous substring, Python 'in').
@@ -201,10 +205,9 @@ def find_advanced_duplicates(
                 continue
             # Determine shorter / longer normalised title.
             if len(si) <= len(nj):
-                short_norm, long_track = si, items[j][0]
+                short_norm, long_idx = si, j
             else:
-                short_norm, long_track = nj, items[i][0]
-            long_norm = long_track and (nj if len(si) <= len(nj) else si)
+                short_norm, long_idx = nj, i
             # Rule 2 + Rule 3 at PAIR level: union only if the shorter title is
             # a SUBSTRING of the longer AND is an EXACT dash-segment of the
             # longer's raw title. This prevents 'my mind' unioning with
@@ -212,7 +215,10 @@ def find_advanced_duplicates(
             # of 'on my mind' which splits to ['on my mind']) while still
             # unioning 'On My Mind' with 'On My Mind - Diplo & SIDEPIECE'
             # ('On My Mind' is an exact segment of the latter).
-            if short_norm in long_norm and short_norm in _segments_normalized(long_track.title):
+            # The exact-segment test implies the substring test (every normalized
+            # dash-segment is a substring of the fully-normalised title), so we
+            # only run the segment lookup (cached now).
+            if short_norm in segs_cache[long_idx]:
                 union(i, j)
 
     # 4) Build clusters (>= 2 members).
@@ -243,7 +249,7 @@ def find_advanced_duplicates(
         # not an exact segment of either. It KEEPS 'On My Mind' with
         # 'On My Mind - Diplo & SIDEPIECE' (splits to ['On My Mind', 'Diplo &
         # SIDEPIECE'] -> 'On My Mind' is an exact segment).
-        if not all(rep_norm in _segments_normalized(items[m][0].title) for m in members):
+        if not all(rep_norm in segs_cache[m] for m in members):
             continue
 
         # Step 1 — artist-name exclusion: if the accordion string matches the

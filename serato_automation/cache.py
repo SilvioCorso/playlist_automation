@@ -57,12 +57,16 @@ def _serialize_tracks(tracks: List[LibraryTrack]) -> list:
 
 def _deserialize_tracks(data: list) -> List[LibraryTrack]:
     tracks: List[LibraryTrack] = []
-    for item in data:
+    # Hoist the known-field set outside the loop (was rebuilt per item).
+    from dataclasses import fields as _dc_fields
+    known = {f.name for f in _dc_fields(LibraryTrack)}
+    _dropped = 0
+    for idx, item in enumerate(data):
         if not isinstance(item, dict):
+            _dropped += 1
             continue
         # Keep only fields that exist on LibraryTrack (forward-compat: extra
         # keys from a newer schema are ignored, missing keys fall back to defaults).
-        known = {f.name for f in __fields(LibraryTrack)}
         kwargs = {k: v for k, v in item.items() if k in known}
         # Scrub stale "[binary data...]" / "b'...'" placeholders left over from
         # an older build so the user sees clean text without a full rescan.
@@ -74,9 +78,17 @@ def _deserialize_tracks(data: list) -> List[LibraryTrack]:
                 kwargs[_f] = _clean_tag_str(_v)
         try:
             tracks.append(LibraryTrack(**kwargs))
-        except TypeError:
-            # A field changed type between versions — skip the bad row.
+        except (TypeError, ValueError) as e:
+            # A field changed type between versions — log and skip the bad row
+            # (was silently dropped, so a schema migration could shrink the
+            # cache with no indication to the user).
+            logger.warning("Cache: riga %d scartata (TypeError/ValueError: %s) — "
+                           "la cache potrebbe essere di una versione precedente.",
+                           idx, e)
+            _dropped += 1
             continue
+    if _dropped:
+        logger.warning("Cache: %d riga/e scartata/e su %d totali.", _dropped, len(data))
     return tracks
 
 

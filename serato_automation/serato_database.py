@@ -241,7 +241,16 @@ def read_database_label_comment(db_path: str) -> Dict[str, Dict[str, str]]:
 # ----------------------------------------------------------------------
 
 def is_serato_running() -> bool:
-    """Best-effort check whether a Serato app is currently running."""
+    """Best-effort check whether a Serato app is currently running.
+
+    Returns True if Serato is definitely running, False if it is definitely
+    NOT running. On subprocess failure (permission denied, antivirus, missing
+    binary) logs a warning and returns True — the SAFE default — so the caller
+    aborts the write instead of corrupting the DB while Serato is open (the
+    docstring at module top explicitly warns Serato overwrites the DB on exit).
+    """
+    import logging
+    _log = logging.getLogger("serato.database")
     try:
         if sys.platform.startswith('win'):
             out = subprocess.run(
@@ -252,8 +261,14 @@ def is_serato_running() -> bool:
             out = subprocess.run(["ps", "-Ax"], capture_output=True, text=True).stdout.lower()
         else:
             out = subprocess.run(["ps", "-A"], capture_output=True, text=True).stdout.lower()
-    except Exception:
-        return False
+    except Exception as e:
+        # Subprocess failed — we can't tell if Serato is running. Assume YES
+        # (safe: caller skips the write) instead of returning False (which
+        # would let the caller write the DB while Serato is open and have its
+        # changes overwritten on Serato exit).
+        _log.warning("is_serato_running: subprocess fallito (%s) — assuming "
+                     "Serato IS running (safe default, write skipped).", e)
+        return True
     return ("serato dj" in out) or ("seratodj" in out) or ("scratchlive" in out)
 
 

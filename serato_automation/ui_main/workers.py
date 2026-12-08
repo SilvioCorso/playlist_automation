@@ -63,11 +63,21 @@ class LibraryScanWorker(WorkerThread):
     def run(self):
         try:
             reader = LibraryReader(self.config)
+            # Expose the reader on self so the main window can read get_stats()
+            # after the scan (BPM/key/comment counts + failed files). Without
+            # this, main_window falls back to a fresh empty LibraryReader and
+            # the post-scan info box always shows "0 BPM, 0 keys, 0 comment".
+            self._reader = reader
             tracks = reader.scan_folder(
                 self.folder,
                 progress_callback=lambda c, t: self.progress.emit(c, t, f"Scansione: {c}/{t}..."),
                 cancel_check=self.isInterruptionRequested,
             )
+            # If the user cancelled, do NOT emit finished with partial data —
+            # the main window would cache the partial library as "complete".
+            if self.isInterruptionRequested():
+                self.progress.emit(0, 0, f"Scansione annullata ({len(tracks)} tracce parziali non salvate)")
+                return
             self.progress.emit(0, 0, f"Indicizzazione completata: {len(tracks)} tracce")
             self.finished.emit(tracks)
         except Exception as e:
@@ -96,6 +106,11 @@ class MatchWorker(WorkerThread):
                 progress_callback=lambda c, t: self.progress.emit(c, t, f"Matching: {c}/{t} brani..."),
                 cancel_check=self.isInterruptionRequested,
             )
+            # If cancelled, do NOT emit finished — the main window would treat
+            # the partial results as a complete match.
+            if self.isInterruptionRequested():
+                self.progress.emit(0, 0, "Matching annullato")
+                return
             matched = sum(1 for r in results if r.is_effectively_matched)
             self.progress.emit(0, 0, f"Matching completato: {matched}/{len(results)}")
             self.finished.emit(results)

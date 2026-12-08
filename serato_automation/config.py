@@ -92,21 +92,53 @@ def get_default_config_path():
 
 
 def load_config(config_path=None):
-    """Load configuration from JSON file. Create default if not exists."""
+    """Load configuration from JSON file. Create default if not exists.
+
+    Uses copy.deepcopy on DEFAULT_CONFIG so nested mutable values
+    (match_thresholds, visible_columns, results_table_columns, …) are NOT
+    shared references with the module-level DEFAULT_CONFIG — a shallow
+    dict() copy would let in-place UI mutations permanently corrupt the
+    defaults for every subsequent load_config() in the same process.
+
+    Also deep-merges the user's config.json over the defaults so a partial
+    user config (e.g. only {"match_thresholds": {"exact": 99}}) doesn't
+    erase the other thresholds.
+    """
     global CONFIG_PATH
     if config_path is None:
         config_path = get_default_config_path()
     CONFIG_PATH = config_path
 
-    config = dict(DEFAULT_CONFIG)
+    import copy
+    import logging
+    _log = logging.getLogger("serato.config")
+    config = copy.deepcopy(DEFAULT_CONFIG)
     if os.path.exists(config_path):
         try:
             with open(config_path, 'r', encoding='utf-8') as f:
                 user_config = json.load(f)
-                config.update(user_config)
-        except (json.JSONDecodeError, IOError):
-            pass
+            _deep_merge(config, user_config)
+        except (json.JSONDecodeError, IOError) as e:
+            # Don't silently swallow a corrupt config — log it so the user
+            # understands why their settings reset. The defaults are used.
+            _log.warning("Config corrotta o illeggibile (%s): uso i valori "
+                         "predefiniti. File: %s", e, config_path)
     return config
+
+
+def _deep_merge(base, override):
+    """Recursively merge *override* into *base* (both dicts, in place).
+
+    Top-level keys in *override* replace scalars in *base*; when BOTH values
+    are dicts, recurse (so a partial {"match_thresholds": {"exact": 99}}
+    doesn't wipe the other thresholds). Lists are replaced wholesale (the
+    user's list IS the intent).
+    """
+    for key, val in (override or {}).items():
+        if (isinstance(val, dict) and isinstance(base.get(key), dict)):
+            _deep_merge(base[key], val)
+        else:
+            base[key] = val
 
 
 def save_config(config, config_path=None):
