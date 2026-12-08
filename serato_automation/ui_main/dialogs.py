@@ -337,7 +337,7 @@ class AlgorithmDialog(QDialog):
 # ===================================================================
 
 class ImportUrlDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, config: Optional[dict] = None):
         super().__init__(parent)
         self.setWindowTitle(tr("import_title"))
         self.setMinimumSize(550, 200)
@@ -345,6 +345,10 @@ class ImportUrlDialog(QDialog):
         self.imported_tracks: List[str] = []
         self._source = ""
         self._worker = None
+        # Config dict forwarded to ImportWorker → import_playlist_from_url →
+        # _import_spotify, so the Client Credentials OAuth path can be used
+        # (Spotify's anonymous embed token is rate-limited to 100 tracks).
+        self._config = config
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -396,7 +400,7 @@ class ImportUrlDialog(QDialog):
         self.status_label.setText(tr("import_in_progress"))
         self.status_label.setStyleSheet("color: #4927af; font-size: 10px;")
 
-        self._worker = ImportWorker(url)
+        self._worker = ImportWorker(url, config=self._config)
         self._worker.progress.connect(self._on_progress)
         self._worker.finished.connect(self._on_finished)
         self._worker.error.connect(self._on_error)
@@ -496,6 +500,7 @@ class SettingsDialog(QDialog):
         self._tabs.addTab(self._build_tab_lingua(),        tr("tab_language"))
         self._tabs.addTab(self._build_tab_updates(),       tr("tab_updates"))
         self._tabs.addTab(self._build_tab_comportamento(), tr("tab_behavior"))
+        self._tabs.addTab(self._build_tab_spotify_api(),   tr("spotify_api_section"))
         self._tabs.addTab(self._build_tab_account(),       tr("tab_account"))
 
         footer = QWidget()
@@ -746,6 +751,104 @@ class SettingsDialog(QDialog):
         lay.addStretch()
         return w
 
+    # ------------------------------------------------------------------ Spotify API
+    def _build_tab_spotify_api(self) -> QWidget:
+        """Spotify Client Credentials OAuth tab.
+
+        The anonymous embed-token path Spotify imports use by default is
+        rate-limited to 100 tracks per playlist. The Client Credentials flow
+        has its own generous rate limit and is the STANDARD way to access
+        public Spotify data server-side. This tab lets the user paste their
+        Client ID + Secret (from developer.spotify.com/dashboard), test the
+        connection, and persist them in config so future imports use the
+        OAuth path automatically.
+        """
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(12)
+
+        # Description / instructions
+        desc = QLabel(tr("spotify_api_desc"))
+        desc.setWordWrap(True)
+        desc.setTextFormat(Qt.TextFormat.RichText)
+        desc.setStyleSheet(
+            "background: #eaf4fb; border: 1px solid #aed6f1; border-radius: 5px; "
+            "padding: 10px; font-size: 10px; color: #555;"
+        )
+        lay.addWidget(desc)
+
+        # Credentials box
+        grp = QGroupBox(tr("spotify_api_section"))
+        gl = QGridLayout(grp)
+        gl.setSpacing(10)
+        gl.setColumnStretch(1, 1)
+
+        gl.addWidget(QLabel(tr("spotify_client_id_label")), 0, 0)
+        self.spotify_client_id_edit = QLineEdit(self._cfg.get("spotify_client_id", ""))
+        self.spotify_client_id_edit.setPlaceholderText("e.g. 1a2b3c4d5e6f7g8h9i0j...")
+        gl.addWidget(self.spotify_client_id_edit, 0, 1)
+
+        gl.addWidget(QLabel(tr("spotify_client_secret_label")), 1, 0)
+        self.spotify_client_secret_edit = QLineEdit(self._cfg.get("spotify_client_secret", ""))
+        # Mask the secret like a password field — never displayed in plain text.
+        self.spotify_client_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.spotify_client_secret_edit.setPlaceholderText("••••••••••••••••")
+        gl.addWidget(self.spotify_client_secret_edit, 1, 1)
+
+        lay.addWidget(grp)
+
+        # Help + Test buttons
+        btn_row = QHBoxLayout()
+        btn_help = QPushButton(tr("spotify_api_help_btn"))
+        set_button_alt(btn_help, "spotify_api_help_tt")
+        btn_help.clicked.connect(self._open_spotify_dev_dashboard)
+        btn_row.addWidget(btn_help)
+
+        self.btn_test_spotify = QPushButton(tr("spotify_api_test_btn"))
+        set_button_alt(self.btn_test_spotify, "spotify_api_test_btn")
+        self.btn_test_spotify.setObjectName("primaryBtn")
+        self.btn_test_spotify.clicked.connect(self._test_spotify_connection)
+        btn_row.addWidget(self.btn_test_spotify)
+        btn_row.addStretch()
+        lay.addLayout(btn_row)
+
+        lay.addStretch()
+        return w
+
+    def _open_spotify_dev_dashboard(self):
+        # Opens the Spotify Developer Dashboard where the user can create a
+        # free app and obtain a Client ID + Client Secret.
+        branding.open_url("https://developer.spotify.com/dashboard")
+
+    def _test_spotify_connection(self):
+        # Validates the entered Client ID + Secret by requesting a Client
+        # Credentials token from Spotify. Synchronous (the token endpoint
+        # typically responds in ~1s) — acceptable for a one-off button click.
+        cid = self.spotify_client_id_edit.text().strip()
+        csec = self.spotify_client_secret_edit.text().strip()
+        if not cid or not csec:
+            QMessageBox.warning(self, tr("title_attention"), tr("spotify_api_test_no_creds"))
+            return
+        self.btn_test_spotify.setEnabled(False)
+        try:
+            from serato_automation.playlist_importer import _spotify_client_credentials_token
+            token = _spotify_client_credentials_token(cid, csec)
+            if token:
+                QMessageBox.information(self, tr("title_attention"), tr("spotify_api_test_ok"))
+            else:
+                QMessageBox.critical(
+                    self, tr("title_attention"),
+                    tr("spotify_api_test_fail", error="No token returned"),
+                )
+        except Exception as e:
+            QMessageBox.critical(
+                self, tr("title_attention"),
+                tr("spotify_api_test_fail", error=str(e)),
+            )
+        finally:
+            self.btn_test_spotify.setEnabled(True)
+
     # ------------------------------------------------------------------ Account
     def _build_tab_account(self) -> QWidget:
         w = QWidget()
@@ -798,6 +901,9 @@ class SettingsDialog(QDialog):
             (i for i, (c, _) in enumerate(DJ_SOFTWARE_OPTIONS) if c == "serato"), 0
         )
         self.dj_software_combo.setCurrentIndex(dj_idx)
+        # Spotify API — reset to empty (no OAuth).
+        self.spotify_client_id_edit.setText("")
+        self.spotify_client_secret_edit.setText("")
 
     def _persist_dialog_size(self):
         size = {"width": self.width(), "height": self.height()}
@@ -824,6 +930,9 @@ class SettingsDialog(QDialog):
         self._cfg["default_rescan_answer"] = "yes" if self.rescan_answer_combo.currentIndex() == 0 else "no"
         self._cfg["dj_software"] = self.dj_software_combo.currentData()
         self._cfg["table_fit_columns"] = self.fit_columns_check.isChecked()
+        # Spotify API credentials (Client Credentials OAuth).
+        self._cfg["spotify_client_id"] = self.spotify_client_id_edit.text().strip()
+        self._cfg["spotify_client_secret"] = self.spotify_client_secret_edit.text().strip()
         self._persist_dialog_size()
         self._applied = dict(self._cfg)
         self.accept()

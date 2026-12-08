@@ -2003,7 +2003,7 @@ class MainWindow(QMainWindow):
             )
 
     def _import_from_url(self):
-        dialog = ImportUrlDialog(self)
+        dialog = ImportUrlDialog(self, config=self.config)
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.imported_tracks:
             current = self.playlist_input.toPlainText().strip()
             new_lines = "\n".join(dialog.imported_tracks)
@@ -2015,6 +2015,16 @@ class MainWindow(QMainWindow):
                 tr("status_imported_from_url",
                    count=len(dialog.imported_tracks), source=dialog._source, total=total)
             )
+            # Spotify anonymous-embed rate limit notice: if exactly 100 tracks
+            # came back from a Spotify URL (the embed hard cap), warn the user
+            # that they need to configure Spotify API credentials in Settings
+            # to get the full playlist.
+            if dialog._source == "Spotify" and len(dialog.imported_tracks) == 100:
+                QMessageBox.warning(
+                    self,
+                    tr("title_attention"),
+                    tr("spotify_limit_notice", count=100, total="125+"),
+                )
 
     def _show_format_guide(self):
         FormatGuideDialog(self, theme=self._current_theme).exec()

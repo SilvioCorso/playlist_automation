@@ -75,11 +75,16 @@ _AMAZON_SUFFIXES = (
 )
 
 
-def import_playlist_from_url(url: str) -> Tuple[str, List[str]]:
+def import_playlist_from_url(url: str, config: Optional[dict] = None) -> Tuple[str, List[str]]:
     """Import playlist tracks from a YouTube, Spotify, or Amazon Music URL.
 
     Routing is based on the parsed hostname (strict match), never on a bare
     substring test, so spoofed URLs cannot reach the fetchers.
+
+    The optional ``config`` dict is forwarded to the Spotify importer so it
+    can use the user's Client Credentials (when configured) to bypass the
+    anonymous-embed-token rate limit (which truncates Spotify playlists to
+    100 tracks).
     """
     url = url.strip()
     if len(url) > 2048:
@@ -99,7 +104,7 @@ def import_playlist_from_url(url: str) -> Tuple[str, List[str]]:
     if host in _YOUTUBE_HOSTS:
         return ('YouTube', _import_youtube(url))
     if host in _SPOTIFY_HOSTS:
-        return ('Spotify', _import_spotify(url))
+        return ('Spotify', _import_spotify(url, config=config))
     if host.endswith(_AMAZON_SUFFIXES) and (host.startswith('music.') or '/music/' in parsed.path):
         return ('Amazon Music', _import_amazon_music(url))
 
@@ -648,10 +653,83 @@ def _extract_yt_titles_recursive(data, depth=0):
 # Spotify import
 # ------------------------------------------------------------------
 
-def _import_spotify(url: str) -> List[str]:
+# Cache for the Client Credentials token (valid 1 hour). Avoids re-fetching
+# the token on every import within the same session.
+_spotify_cc_token: Optional[str] = None
+_spotify_cc_token_expires: float = 0.0
+
+
+def _spotify_client_credentials_token(client_id: str, client_secret: str) -> Optional[str]:
+    """Obtain a Spotify Web API token via the Client Credentials flow.
+
+    POSTs to https://accounts.spotify.com/api/token with
+    grant_type=client_credentials + Basic auth (base64(client_id:client_secret)).
+    Returns an access token valid for 1 hour, or None on failure. The token is
+    cached so repeated imports within the same session don't re-fetch it.
+
+    Unlike the anonymous embed token (which Spotify rate-limits to death),
+    the Client Credentials token has its own generous rate limit and is the
+    STANDARD way to access public Spotify data server-side.
+    """
+    import time as _time
+    import base64 as _base64
+
+    global _spotify_cc_token, _spotify_cc_token_expires
+
+    # Return cached token if still valid (with a 60s safety margin).
+    if _spotify_cc_token and _time.time() < _spotify_cc_token_expires - 60:
+        return _spotify_cc_token
+
+    if not client_id or not client_secret:
+        return None
+
+    creds = f"{client_id}:{client_secret}".encode("utf-8")
+    b64 = _base64.b64encode(creds).decode("ascii")
+    body = b"grant_type=client_credentials"
+    req = urllib.request.Request(
+        "https://accounts.spotify.com/api/token",
+        data=body,
+        headers={
+            "Authorization": f"Basic {b64}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+        method="POST",
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=15)
+        data = json.loads(resp.read().decode())
+        token = data.get("access_token")
+        expires_in = data.get("expires_in", 3600)
+        if token:
+            _spotify_cc_token = token
+            _spotify_cc_token_expires = _time.time() + expires_in
+            logger.info("Spotify Client Credentials token obtained (expires in %ds)", expires_in)
+            return token
+    except Exception as e:
+        logger.warning("Spotify Client Credentials failed: %s", e)
+    return None
+
+
+def _spotify_get_total_tracks(token: str, playlist_id: str) -> Optional[int]:
+    """Get the total track count for a playlist (1 API call)."""
+    api = f"https://api.spotify.com/v1/playlists/{playlist_id}/tracks?limit=1&fields(total)"
+    try:
+        req = urllib.request.Request(api, headers={"Authorization": f"Bearer {token}"})
+        return json.loads(urllib.request.urlopen(req, timeout=15).read().decode()).get("total")
+    except Exception:
+        return None
+
+
+def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
     """Extract track names from a Spotify playlist.
 
-    Strategy (no OAuth, no Playwright needed):
+    Strategy (in priority order):
+      0. Client Credentials OAuth (when the user has configured
+         spotify_client_id + spotify_client_secret). This is the ONLY
+         reliable way to get >100 tracks — the anonymous embed token used
+         below is rate-limited to death by Spotify (429 with 17h+ Retry-After).
+         The CC token has its own generous rate limit and is the STANDARD way
+         to access public Spotify data server-side.
       1. Fetch the embed page (open.spotify.com/embed/playlist/{id}) via
          urllib — Spotify server-renders the first ~100 tracks in
          __NEXT_DATA__, PLUS an anonymous accessToken the embed player uses.
@@ -664,6 +742,25 @@ def _import_spotify(url: str) -> List[str]:
          fall back to the 100-track embed trackList. If that also failed,
          fall back to Playwright (scroll the embed) as a last resort.
     """
+    # --- PRIMARY path: Client Credentials (when user configured creds) ---
+    # This is the ONLY reliable way to get >100 tracks — the anonymous embed
+    # token is rate-limited to death by Spotify.
+    if config:
+        cid = config.get("spotify_client_id", "").strip()
+        csec = config.get("spotify_client_secret", "").strip()
+        if cid and csec:
+            cc_token = _spotify_client_credentials_token(cid, csec)
+            if cc_token:
+                pid_match = re.search(r'playlist/([A-Za-z0-9]+)', url)
+                if pid_match:
+                    try:
+                        api_titles = _spotify_webapi_all_tracks(cc_token, pid_match.group(1))
+                        if api_titles:
+                            logger.info("Spotify Client Credentials: got %d tracks", len(api_titles))
+                            return api_titles
+                    except Exception as e:
+                        logger.warning("Spotify CC Web API failed: %s — falling back", e)
+
     embed_url = url.replace('open.spotify.com/', 'open.spotify.com/embed/')
     embed_url = embed_url.split('?')[0]
     logger.info("Spotify embed URL: %s", embed_url)

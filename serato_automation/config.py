@@ -41,6 +41,8 @@ DEFAULT_CONFIG = {
     "bpm_reference": 0,
     "font_size": 11,
     "language": "auto",
+    "spotify_client_id": "",
+    "spotify_client_secret": "",
     "dj_software": "serato",
     "settings_dialog_size": {"width": 560, "height": 500},
     "auto_update": False,

@@ -119,14 +119,15 @@ class MatchWorker(WorkerThread):
 
 
 class ImportWorker(WorkerThread):
-    def __init__(self, url: str):
+    def __init__(self, url: str, config: Optional[dict] = None):
         super().__init__()
         self.url = url
+        self.config = config
 
     def run(self):
         try:
             from serato_automation.playlist_importer import import_playlist_from_url
-            source, tracks = import_playlist_from_url(self.url)
+            source, tracks = import_playlist_from_url(self.url, config=self.config)
             self.progress.emit(0, len(tracks), f"Importazione completata: {len(tracks)} brani da {source}")
             self.finished.emit((source, tracks))
         except Exception as e:
