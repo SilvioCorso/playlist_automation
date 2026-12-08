@@ -2173,7 +2173,14 @@ class MainWindow(QMainWindow):
 
         On every scan the accordion is sorted A→Z by default (per the user's
         spec); the sort dropdown is reset to A→Z too so its state matches the
-        visible order."""
+        visible order.
+
+        IMPORTANT: even when the current filter finds NO groups, we still enter
+        duplicates_adv mode + switch to the editing tab (accordion view). This
+        keeps the Versioned filter + Sort dropdowns reachable so the user can
+        switch filter (e.g. to 'Show only versioned' or 'Show all') WITHOUT
+        having to re-click the button. The info message is shown AFTER the tab
+        switch (non-blocking for the workflow)."""
         if not self.library_tracks:
             QMessageBox.warning(self, tr("title_attention"), tr("msg_scan_first"))
             return
@@ -2188,18 +2195,18 @@ class MainWindow(QMainWindow):
                                             versioned_filter=versioned_filter)
 
         groups = self._run_busy(tr("dup_adv_busy"), work)
-        if not groups:
-            self._editing_mode = ""
-            self.editing_status.setText(tr("dup_adv_none"))
-            QMessageBox.information(
-                self, tr("btn_duplicates_advanced"), tr("dup_adv_none"))
-            return
 
-        self._build_duplicate_accordion(groups)
-        total_tracks = sum(g["count"] for g in groups)
+        # Always enter duplicates_adv mode + build the accordion (empty if no
+        # groups matched) + switch to the editing tab so the filter/sort
+        # dropdowns are reachable even on an empty result.
         self._editing_mode = "duplicates_adv"
-        self.editing_status.setText(
-            tr("dup_adv_status", groups=len(groups), tracks=total_tracks))
+        self._build_duplicate_accordion(groups)
+        if groups:
+            total_tracks = sum(g["count"] for g in groups)
+            self.editing_status.setText(
+                tr("dup_adv_status", groups=len(groups), tracks=total_tracks))
+        else:
+            self.editing_status.setText(tr("dup_adv_none"))
         # Accordion view (page 1) — Save All / Replace / Copy don't apply (each
         # group has its own per-row Save / Delete / Player). But Update Serato
         # stays ENABLED: after saving a row's tags in any accordion, the user
@@ -2218,6 +2225,12 @@ class MainWindow(QMainWindow):
             self._cmb_dup_sort.blockSignals(True)
             self._cmb_dup_sort.setCurrentIndex(0)  # A→Z
             self._cmb_dup_sort.blockSignals(False)
+        # Informational notice ONLY (after the tab switch + accordion build) so
+        # the user lands in the editing tab with the dropdowns visible and can
+        # immediately switch filter if the default found nothing.
+        if not groups:
+            QMessageBox.information(
+                self, tr("btn_duplicates_advanced"), tr("dup_adv_none"))
 
     def _sort_accordion_groups(self, ascending: bool):
         """Sort the accordion group widgets by their representative title
