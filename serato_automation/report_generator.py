@@ -26,10 +26,20 @@ class ReportGenerator:
         excluded_matched = [r for r in results if r.is_effectively_matched and r.library_track]
 
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
-        filename = f"Brani_Mancanti_{event_name}_{timestamp}.txt"
+        # Sanitise event_name for use as a filename — the user types this in
+        # a free-text field; a '/' or ':' would crash open() with FileNotFoundError.
+        import re as _re
+        safe_event = _re.sub(r'[\\\/:*?"<>|]', '_', event_name or '').strip() or "Evento"
+        filename = f"Brani_Mancanti_{safe_event}_{timestamp}.txt"
         filepath = os.path.join(self.output_dir, filename)
+        # Ensure the output directory exists (it may have been deleted or be on
+        # an unplugged drive since the config was saved).
+        try:
+            os.makedirs(self.output_dir, exist_ok=True)
+        except Exception:
+            pass
 
-        with open(filepath, 'w', encoding='utf-8') as f:
+        with open(filepath, 'w', encoding='utf-8', errors='replace') as f:
             f.write(f"=== BRANI MANCANTI - {event_name} ===\n")
             f.write(f"Generato: {datetime.now().strftime('%d/%m/%Y %H:%M')}\n")
             f.write(f"Totale brani mancanti: {len(truly_missing)}\n")
@@ -73,10 +83,16 @@ class ReportGenerator:
         missing = [r for r in results if not r.is_effectively_matched]
 
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
-        filename = f"Report_Completo_{event_name}_{timestamp}.txt"
+        import re as _re
+        safe_event = _re.sub(r'[\\\/:*?"<>|]', '_', event_name or '').strip() or "Evento"
+        filename = f"Report_Completo_{safe_event}_{timestamp}.txt"
         filepath = os.path.join(self.output_dir, filename)
+        try:
+            os.makedirs(self.output_dir, exist_ok=True)
+        except Exception:
+            pass
 
-        with open(filepath, 'w', encoding='utf-8') as f:
+        with open(filepath, 'w', encoding='utf-8', errors='replace') as f:
             f.write(f"=== REPORT COMPLETO - {event_name} ===\n")
             f.write(f"Generato: {datetime.now().strftime('%d/%m/%Y %H:%M')}\n")
             f.write(f"Totale playlist: {len(results)} brani\n")
@@ -126,8 +142,14 @@ class ReportGenerator:
         missing = [r for r in results if not r.is_effectively_matched]
 
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
-        filename = f"Da_Cercare_{event_name}_{timestamp}.txt"
+        import re as _re
+        safe_event = _re.sub(r'[\\/:*?"<>|]', '_', event_name or '').strip() or "Evento"
+        filename = f"Da_Cercare_{safe_event}_{timestamp}.txt"
         filepath = os.path.join(self.output_dir, filename)
+        try:
+            os.makedirs(self.output_dir, exist_ok=True)
+        except Exception:
+            pass
 
         with open(filepath, 'w', encoding='utf-8') as f:
             for r in missing:

@@ -43,8 +43,9 @@ def log_startup_message() -> str:
 def is_pro_license(config: Optional[dict] = None) -> bool:
     """Return True when a valid Pro license is stored in config.
 
-    Placeholder until the licensing backend is wired — always False for now.
+    Placeholder until the licensing backend is wired — ALWAYS False. The
+    previous implementation read config["license_pro"], which a user could
+    flip to True by editing the plaintext config.json (bypass). Hardcoded
+    False until a real signature/online check exists.
     """
-    if not config:
-        return False
-    return bool(config.get("license_pro", False))
+    return False

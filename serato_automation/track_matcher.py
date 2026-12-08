@@ -583,8 +583,12 @@ class TrackMatcher:
             return MatchResult(playlist_track=playlist_track, candidates=[])
 
         candidates = [CandidateMatch(best_track, best_score, best_conf)]
-        alternatives = self._find_alternatives(playlist_track, best_track, best_score)
-        candidates.extend(alternatives)
+        # Skip the expensive O(N) alternatives scan when the best match is
+        # already perfect — there's nothing to improve and the scan re-runs
+        # the full pipeline on every library track with word coverage >= 0.5.
+        if best_score < 100:
+            alternatives = self._find_alternatives(playlist_track, best_track, best_score)
+            candidates.extend(alternatives)
 
         # Sort ALL candidates by score descending so index 0 is always highest
         candidates.sort(key=lambda c: c.score, reverse=True)
@@ -1437,6 +1441,13 @@ class TrackMatcher:
                         confidence=self._confidence(score),
                     ))
                     seen_paths.add(track.filepath)
+                    # Early-exit: once we have enough alternatives, stop
+                    # scanning the rest of the library — the full-pipeline
+                    # call above is the most expensive op in the matcher, and
+                    # without this break a 50k library could run ~5k pipeline
+                    # calls per playlist track.
+                    if len(alternatives) >= MAX_CANDIDATES:
+                        break
 
         alternatives.sort(key=lambda c: c.score, reverse=True)
         return alternatives[:MAX_CANDIDATES]

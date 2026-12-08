@@ -331,7 +331,13 @@ class MainWindow(QMainWindow):
         if self._player_current_row < 0:
             return
         duration = self._player.duration()
-        pw = getattr(self, "_player_active_widget", None) or self._get_active_player_widget()
+        # Use the SAFE accessor — _player_active_widget may point at a
+        # PlayerCellWidget whose C++ object was destroyed (accordion group
+        # rebuilt mid-playback). Accessing pw.slider then raises RuntimeError
+        # inside a signal slot -> event-loop corruption. Every other player
+        # slot uses _safe_active_player_widget(); _player_seek was the only
+        # one that didn't.
+        pw = self._safe_active_player_widget()
         if pw and duration > 0:
             smax = pw.slider.maximum()
             if 0 < smax < duration:
@@ -1955,7 +1961,10 @@ class MainWindow(QMainWindow):
         )
         if not filepath:
             return
-        for enc in ("utf-8", "utf-8-sig", "latin-1", "cp1252"):
+        # utf-8-sig FIRST so a BOM-prefixed file is read correctly (utf-8
+        # succeeds on a BOM file but leaves \ufeff glued to the first track
+        # line, which the matcher then sees as a stray char in the artist).
+        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
             try:
                 with open(filepath, "r", encoding=enc) as f:
                     self.playlist_input.setPlainText(f.read())
@@ -2850,29 +2859,20 @@ class MainWindow(QMainWindow):
             ordered = [entries[r] for r in rows] if len(entries) == len(rows) else entries
             self._populate_editing_entries(ordered)
         else:
-            # Accordion table: reorder rows in-place by swapping all cell items.
-            # Collect all items/widgets per row, then reassign.
-            ncols = table.columnCount()
-            row_data = []
-            for r in range(table.rowCount()):
-                items = []
-                for c in range(ncols):
-                    items.append(table.takeItem(r, c))
-                widgets = {}
-                for c in range(ncols):
-                    w = table.cellWidget(r, c)
-                    if w:
-                        table.removeCellWidget(r, c)
-                        widgets[c] = w
-                row_data.append((items, widgets))
-            # Place rows in sorted order
-            for new_row, old_row in enumerate(rows):
-                items, widgets = row_data[old_row]
-                for c in range(ncols):
-                    if items[c]:
-                        table.setItem(new_row, c, items[c])
-                    if c in widgets:
-                        table.setCellWidget(new_row, c, widgets[c])
+            # Accordion table: reorder g["tracks"] to match the sorted visual
+            # order, then REBUILD the table so every Hide/Delete/Player button
+            # gets a FRESH row index. The old in-place cell/widget swap left
+            # g["tracks"] and the button lambdas' captured row indices out of
+            # sync with the visual order -> auto-save wrote the wrong file,
+            # Hide/Delete targeted the wrong track, the player played the wrong
+            # audio after a column sort.
+            g = getattr(table, "_dup_group_data", None)
+            if g and len(rows) == len(g["tracks"]):
+                g["tracks"] = [g["tracks"][old] for old in rows]
+                g["count"] = len(g["tracks"])
+                # Rebuild the group table (track=None -> no filtering, just a
+                # fresh rebuild with the reordered track list).
+                self._rebuild_dup_group_after_delete(table, None)
 
         order = Qt.SortOrder.AscendingOrder if ascending else Qt.SortOrder.DescendingOrder
         table.horizontalHeader().setSortIndicator(col, order)
@@ -3045,8 +3045,18 @@ class MainWindow(QMainWindow):
                 self._remove_dup_group_for_table(table)
             else:
                 # Rebuild the group table so the remaining rows' Hide/Delete
-                # buttons keep fresh row indices (same path as a delete).
-                self._rebuild_dup_group_after_delete(table, track)
+                # buttons keep fresh row indices. DEFERRED via singleShot(0)
+                # + generation guard — the Hide button that emitted the signal
+                # lives in the table that is deleteLater()'d DURING the rebuild;
+                # a synchronous rebuild lets queued paint/mouse events fire on
+                # the dead button -> UI freeze (same crash pattern the Delete
+                # path fixed at line 3356).
+                gen = getattr(self, "_dup_adv_generation", 0)
+                src = table
+                QTimer.singleShot(
+                    0,
+                    lambda: self._rebuild_dup_group_after_delete_guarded(src, track, gen)
+                )
         self.statusBar().showMessage(f"Row hidden ({track.title or '?'})")
 
     def _remove_dup_group_for_table(self, table):
@@ -4112,6 +4122,11 @@ class MainWindow(QMainWindow):
     def _on_rescan_for_close_finished(self, tracks):
         folder = self.music_folder_input.text().strip()
         self.library_tracks = tracks
+        # Merge label/comment from Serato DB V2 BEFORE saving the cache, so the
+        # on-disk cache has the same values the user sees in Serato (not the raw
+        # audio-tag values). _on_scan_finished (line 1906) does this; the rescan
+        # path was missing it, leaving the cache inconsistent until next launch.
+        self._merge_serato_label_comment(folder)
         self._save_library_cache(tracks, folder)
         self._logger.info("Rescan pre-chiusura completato: %d tracce", len(tracks))
         if hasattr(self, '_close_progress') and self._close_progress:

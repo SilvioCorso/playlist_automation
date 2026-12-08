@@ -495,7 +495,11 @@ class CrateWriter:
             return None
 
         os.makedirs(output_dir, exist_ok=True)
-        crate_filename = f"{crate_name}.crate"
+        # Sanitise the crate name for use as a filename — the user types this
+        # in a free-text field; a '/' or ':' would crash open() downstream.
+        import re as _re
+        safe_name = _re.sub(r'[\\/:*?"<>|]', '_', crate_name or '').strip() or "crate"
+        crate_filename = f"{safe_name}.crate"
         crate_path = os.path.join(output_dir, crate_filename)
 
         # Determine drives for debug log

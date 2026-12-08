@@ -32,8 +32,11 @@ class PlaylistTrack:
 class PlaylistParser:
     """Parses playlists from various formats into a unified structure."""
 
-    # Common separators in playlist entries
-    SEPARATORS = re.compile(r'\s*[-\u2013\u2014:|/]\s*')
+    # Common separators in playlist entries.
+    # NOTE: '/' is intentionally NOT a separator — it is a legitimate part of
+    # many artist/band names (AC/DC, M/A/R/R/S, Iron Maiden/Brave New World
+    # compilations). Only split on '/' when surrounded by whitespace.
+    SEPARATORS = re.compile(r'\s*[-\u2013\u2014:|]\s*|\s/\s')
 
     # Patterns for cleaning text
     CLEANUP_PATTERNS = [
@@ -130,27 +133,38 @@ class PlaylistParser:
         return False
 
     def _parse_csv_content(self, lines: List[str]) -> List[PlaylistTrack]:
-        """Parse CSV content lines."""
+        """Parse CSV content lines using the csv module (handles quoted fields
+        with embedded commas — str.split broke 'David Guetta, Jr.,Titanium'
+        into 3 parts with a stray quote on the artist)."""
+        import csv as _csv
+        import io as _io
         self.tracks = []
         for line in lines:
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-            # Try multiple delimiters
+            # Use the csv module to respect quoted fields. Try the common
+            # delimiters; csv.Sniffer is overkill for a single line.
+            parts = None
             for delimiter in [',', ';', '\t']:
-                parts = line.split(delimiter)
-                if len(parts) >= 2:
-                    track = self._create_track_from_parts(parts)
-                    if track:
-                        # Always preserve the original full line
-                        track.original_line = line
-                        self.tracks.append(track)
-                        break
-            else:
-                # Single column - try to parse as "Artist - Title"
-                track = self._parse_single_line(line)
+                try:
+                    row = next(_csv.reader(_io.StringIO(line), delimiter=delimiter))
+                except (StopIteration, _csv.Error):
+                    row = None
+                if row and len(row) >= 2:
+                    parts = row
+                    break
+            if parts is not None:
+                track = self._create_track_from_parts(parts)
                 if track:
+                    # Always preserve the original full line
+                    track.original_line = line
                     self.tracks.append(track)
+                    continue
+            # Single column - try to parse as "Artist - Title"
+            track = self._parse_single_line(line)
+            if track:
+                self.tracks.append(track)
         return self.tracks
 
     def _parse_m3u(self, content: str) -> List[PlaylistTrack]:
