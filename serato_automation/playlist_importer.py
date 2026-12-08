@@ -649,17 +649,60 @@ def _extract_yt_titles_recursive(data, depth=0):
 # ------------------------------------------------------------------
 
 def _import_spotify(url: str) -> List[str]:
-    """Extract track names from Spotify playlist."""
+    """Extract track names from a Spotify playlist.
+
+    Fast path: fetch the embed page with urllib and parse __NEXT_DATA__
+    (works for playlists up to ~100 tracks — the embed server-renders only
+    the first page).
+
+    Slow path: if the fast path returns fewer tracks than the playlist's
+    declared total, fall back to Playwright (scroll the embed to lazy-load
+    every track). This handles playlists with >100 tracks.
+    """
     embed_url = url.replace('open.spotify.com/', 'open.spotify.com/embed/')
     embed_url = embed_url.split('?')[0]
-
     logger.info("Spotify embed URL: %s", embed_url)
 
+    titles: List[str] = []
+    total: Optional[int] = None
     try:
         html = _fetch_url(embed_url)
-        return _parse_spotify_embed(html)
+        titles, total = _parse_spotify_embed(html)
     except Exception as e:
-        logger.warning("Spotify embed failed: %s", e)
+        logger.warning("Spotify embed fast path failed: %s", e)
+        # Fall straight through to Playwright if the fast path errored.
+
+    # If the fast path got everything (or we don't know the total and got
+    # something), return it. Only invoke the heavy Playwright path when we
+    # KNOW tracks are missing (total is set and > len(titles)).
+    if titles and (total is None or len(titles) >= total):
+        return titles
+
+    # Tracks are missing -> try Playwright to get the full list.
+    if total is not None:
+        logger.info(
+            "Spotify: fast path got %d/%d tracks -> trying Playwright fallback",
+            len(titles), total
+        )
+    try:
+        pw_tracks = _import_spotify_playwright(url)
+        # Playwright may return more tracks (and in a possibly different
+        # "artist - title" format). Prefer the Playwright result if it got
+        # more tracks than the fast path.
+        if len(pw_tracks) > len(titles):
+            return pw_tracks
+        return pw_tracks if pw_tracks else titles
+    except ValueError as e:
+        # Playwright not installed or failed — return what we have (partial)
+        # and warn the user that the list is incomplete.
+        if titles:
+            logger.warning(
+                "Spotify: returning partial list (%d tracks, total=%s) — "
+                "Playwright fallback failed: %s",
+                len(titles), total, e
+            )
+            return titles
+        # No tracks at all and Playwright failed -> raise the original error.
         raise ValueError(
             f"Errore nell'importazione da Spotify: {e}\n\n"
             "Possibili cause:\n"
@@ -669,17 +712,29 @@ def _import_spotify(url: str) -> List[str]:
         )
 
 
-def _parse_spotify_embed(html: str) -> List[str]:
+def _parse_spotify_embed(html: str) -> Tuple[List[str], Optional[int]]:
     """Parse Spotify embed HTML to extract track info.
 
     Spotify embed JSON structure (current):
       entity.trackList[i].title = track name
       entity.trackList[i].subtitle = artist name(s)
+      entity.totalLength = declared total number of tracks in the playlist
+        (the embed only server-renders the first ~100; the rest are
+        lazy-loaded on scroll). We return this count so the caller can
+        decide whether to fall back to Playwright.
 
     NOTE: The 'title'/'subtitle' fields are used in the embed page,
     NOT 'trackName'/'artistName'/'name'/'artists' as in the full Spotify app.
+
+    Returns:
+        (titles, total): titles is the list of "Artist - Song" strings
+        parsed so far; total is the playlist's declared total track count
+        (from entity.totalLength / trackCount / total) when known, else None.
+        Regex-based fallback methods cannot determine the total, so they
+        return (titles, None).
     """
-    titles = []
+    titles: List[str] = []
+    total: Optional[int] = None
 
     # Method 1: __NEXT_DATA__ JSON — extract via known path
     json_match = re.search(
@@ -694,6 +749,16 @@ def _parse_spotify_embed(html: str) -> List[str]:
             try:
                 entity = data['props']['pageProps']['state']['data']['entity']
                 if entity and 'trackList' in entity:
+                    # Extract the declared total track count.
+                    for _tot_key in ('totalLength', 'trackCount', 'total'):
+                        _tot_val = entity.get(_tot_key)
+                        if _tot_val is not None:
+                            try:
+                                total = int(_tot_val)
+                            except (TypeError, ValueError):
+                                total = None
+                            if total is not None:
+                                break
                     track_list = entity['trackList']
                     if isinstance(track_list, list) and track_list:
                         for item in track_list:
@@ -706,16 +771,19 @@ def _parse_spotify_embed(html: str) -> List[str]:
                                 else:
                                     titles.append(song)
                         if titles:
-                            logger.info("Spotify trackList: trovati %d brani", len(titles))
-                            return titles
+                            logger.info(
+                                "Spotify trackList: trovati %d brani (total=%s)",
+                                len(titles), total
+                            )
+                            return titles, total
             except (KeyError, TypeError) as e:
                 logger.warning("Spotify direct path failed: %s", e)
 
-            # Fallback: recursive JSON search
+            # Fallback: recursive JSON search — total is unknown here.
             tracks = _extract_spotify_tracks_recursive(data)
             if tracks:
                 logger.info("Spotify recursive: trovati %d brani", len(tracks))
-                return tracks
+                return tracks, None
 
         except (json.JSONDecodeError, KeyError) as e:
             logger.warning("Spotify __NEXT_DATA__ parse error: %s", e)
@@ -733,7 +801,7 @@ def _parse_spotify_embed(html: str) -> List[str]:
                 titles.append(f"{artist} - {song}")
         if titles:
             logger.info("Spotify regex title/subtitle: trovati %d brani", len(titles))
-            return titles
+            return titles, None
 
     # Method 3: Regex — try trackName/artistName (older Spotify format)
     track_names = re.findall(r'"trackName"\s*:\s*"([^"]+)"', html)
@@ -744,7 +812,7 @@ def _parse_spotify_embed(html: str) -> List[str]:
             titles.append(f"{artist_names[i]} - {track_names[i]}")
         if titles:
             logger.info("Spotify regex trackName: trovati %d brani", len(titles))
-            return titles
+            return titles, None
 
     # Method 4: Last resort — standalone title fields
     all_titles = re.findall(r'"title"\s*:\s*"([^"]+)"', html)
@@ -766,7 +834,7 @@ def _parse_spotify_embed(html: str) -> List[str]:
         )
 
     logger.info("Spotify: trovati %d brani", len(titles))
-    return titles
+    return titles, None
 
 
 def _extract_spotify_tracks_recursive(data, depth=0) -> List[str]:
@@ -809,6 +877,139 @@ def _extract_spotify_tracks_recursive(data, depth=0) -> List[str]:
         for item in data:
             tracks.extend(_extract_spotify_tracks_recursive(item, depth + 1))
 
+    return tracks
+
+
+def _import_spotify_playwright(url: str) -> List[str]:
+    """Scroll the Spotify embed page with a headless browser to harvest ALL
+    tracks (the embed server-renders only the first ~100; the rest are
+    lazy-loaded on scroll). Used as a fallback when the fast urllib parse
+    returns fewer tracks than the playlist's total count.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise ValueError(
+            "Per importare playlist Spotify con piu di 100 brani e necessario "
+            "Playwright.\n\n"
+            "Installa le dipendenze con:\n"
+            "    pip install playwright\n"
+            "    playwright install chromium\n\n"
+            "Oppure installa le dipendenze Amazon (che includono Playwright):\n"
+            "    pip install -r requirements-amazon.txt"
+        )
+
+    embed_url = url.replace('open.spotify.com/', 'open.spotify.com/embed/')
+    embed_url = embed_url.split('?')[0]
+    logger.info("Spotify Playwright embed URL: %s", embed_url)
+
+    tracks: List[str] = []
+    with sync_playwright() as p:
+        browser = None
+        try:
+            browser = p.chromium.launch(headless=True)
+        except Exception as e:
+            raise ValueError(
+                "Impossibile avviare il browser headless di Playwright.\n\n"
+                "Esegui una volta:\n"
+                "    playwright install chromium\n\n"
+                f"Dettaglio errore: {e}"
+            )
+        try:
+            context = browser.new_context(
+                user_agent=(
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                    'AppleWebKit/537.36 (KHTML, like Gecko) '
+                    'Chrome/120.0.0.0 Safari/537.36'
+                ),
+                viewport={'width': 1280, 'height': 900},
+                locale='it-IT',
+            )
+            page = context.new_page()
+            try:
+                page.goto(embed_url, wait_until='networkidle', timeout=60000)
+            except Exception as e:
+                logger.warning("Spotify Playwright goto warning: %s", e)
+            page.wait_for_timeout(4000)
+
+            # The embed renders tracks as <li> rows inside a scrollable
+            # container. Each row's button has the aria-label
+            # "Play <Artist> - <Title>" or "Riproduci <Artist> - <Title>".
+            # We scroll the embed's scroll container and harvest unique
+            # aria-labels until no new rows appear.
+            seen = set()
+            ordered: List[str] = []
+            no_progress = 0
+            prev = 0
+            for _ in range(200):
+                labels = page.evaluate(
+                    """() => {
+                        const out = [];
+                        // Spotify embed track rows
+                        const rows = document.querySelectorAll(
+                            '[data-testid="track-list-row"], [role="row"], li[class*="track"], div[class*="TrackRow"]');
+                        for (const r of rows) {
+                            const btn = r.querySelector('button[aria-label]');
+                            if (btn) {
+                                const al = btn.getAttribute('aria-label');
+                                if (al) out.push(al);
+                            }
+                        }
+                        return out;
+                    }"""
+                )
+                for lbl in labels:
+                    key = lbl.strip()
+                    if key and key not in seen:
+                        seen.add(key)
+                        ordered.append(key)
+                # Scroll the embed's inner scroll container (and the window).
+                page.evaluate(
+                    """() => {
+                        // find the scrollable container inside the embed
+                        const all = document.querySelectorAll('*');
+                        let scrolled = false;
+                        for (const el of all) {
+                            const s = getComputedStyle(el);
+                            if ((s.overflowY === 'auto' || s.overflowY === 'scroll')
+                                && el.scrollHeight > el.clientHeight + 50) {
+                                el.scrollTop += 1200;
+                                scrolled = true;
+                            }
+                        }
+                        if (!scrolled) window.scrollBy(0, 1200);
+                    }"""
+                )
+                page.wait_for_timeout(400)
+                if len(seen) == prev:
+                    no_progress += 1
+                    if no_progress >= 12:
+                        break
+                else:
+                    no_progress = 0
+                prev = len(seen)
+
+            # Normalise aria-labels: strip leading "Play "/"Riproduci "/etc.
+            import re as _re
+            for lbl in ordered:
+                t = lbl
+                # Remove leading action verbs in IT/EN.
+                for prefix in ('Riproduci ', 'Play ', 'Anteprima di ', 'Preview '):
+                    if t.startswith(prefix):
+                        t = t[len(prefix):]
+                        break
+                t = t.strip()
+                if t:
+                    tracks.append(t)
+        finally:
+            browser.close()
+
+    if not tracks:
+        raise ValueError(
+            "Nessun brano trovato via Playwright (la pagina embed potrebbe "
+            "aver cambiato struttura)."
+        )
+    logger.info("Spotify Playwright: trovati %d brani", len(tracks))
     return tracks
 
 
