@@ -651,90 +651,165 @@ def _extract_yt_titles_recursive(data, depth=0):
 def _import_spotify(url: str) -> List[str]:
     """Extract track names from a Spotify playlist.
 
-    Fast path: fetch the embed page with urllib and parse __NEXT_DATA__
-    (works for playlists up to ~100 tracks — the embed server-renders only
-    the first page).
-
-    Slow path: if the fast path returns fewer tracks than the playlist's
-    declared total, fall back to Playwright (scroll the embed to lazy-load
-    every track). This handles playlists with >100 tracks.
+    Strategy (no OAuth, no Playwright needed):
+      1. Fetch the embed page (open.spotify.com/embed/playlist/{id}) via
+         urllib — Spotify server-renders the first ~100 tracks in
+         __NEXT_DATA__, PLUS an anonymous accessToken the embed player uses.
+      2. Extract the accessToken + playlist ID from __NEXT_DATA__.
+      3. Use the accessToken with the public Spotify Web API
+         (GET /v1/playlists/{id}/tracks?offset=N&limit=100) to paginate
+         EVERY track — handles playlists of any size. The token is anonymous
+         (read-only public data) and refreshed on every embed fetch.
+      4. If the Web API path fails (token expired, rate-limited, network),
+         fall back to the 100-track embed trackList. If that also failed,
+         fall back to Playwright (scroll the embed) as a last resort.
     """
     embed_url = url.replace('open.spotify.com/', 'open.spotify.com/embed/')
     embed_url = embed_url.split('?')[0]
     logger.info("Spotify embed URL: %s", embed_url)
 
-    titles: List[str] = []
-    total: Optional[int] = None
+    embed_titles: List[str] = []
+    access_token: Optional[str] = None
     try:
         html = _fetch_url(embed_url)
-        titles, total = _parse_spotify_embed(html)
+        embed_titles, _total, access_token = _parse_spotify_embed(html)
     except Exception as e:
-        logger.warning("Spotify embed fast path failed: %s", e)
-        # Fall straight through to Playwright if the fast path errored.
+        logger.warning("Spotify embed fetch failed: %s", e)
 
-    # If the fast path got everything (or we don't know the total and got
-    # something), return it. Only invoke the heavy Playwright path when we
-    # KNOW tracks are missing (total is set and > len(titles)).
-    if titles and (total is None or len(titles) >= total):
-        return titles
+    # Extract the playlist ID from the original URL.
+    pid_match = re.search(r'playlist/([A-Za-z0-9]+)', url)
+    playlist_id = pid_match.group(1) if pid_match else None
 
-    # Tracks are missing -> try Playwright to get the full list.
-    if total is not None:
-        logger.info(
-            "Spotify: fast path got %d/%d tracks -> trying Playwright fallback",
-            len(titles), total
-        )
+    # --- Web API path (handles >100 tracks) ---
+    if access_token and playlist_id:
+        try:
+            api_titles = _spotify_webapi_all_tracks(access_token, playlist_id)
+            if api_titles:
+                logger.info("Spotify Web API: got %d tracks", len(api_titles))
+                return api_titles
+        except Exception as e:
+            logger.warning("Spotify Web API path failed: %s — falling back", e)
+
+    # --- Fallback: the embed trackList (first ~100) ---
+    if embed_titles:
+        logger.info("Spotify: using embed trackList (%d tracks)", len(embed_titles))
+        return embed_titles
+
+    # --- Last resort: Playwright scroll (may get <100 due to virtualization) ---
     try:
         pw_tracks = _import_spotify_playwright(url)
-        # Playwright may return more tracks (and in a possibly different
-        # "artist - title" format). Prefer the Playwright result if it got
-        # more tracks than the fast path.
-        if len(pw_tracks) > len(titles):
+        if pw_tracks:
             return pw_tracks
-        return pw_tracks if pw_tracks else titles
-    except ValueError as e:
-        # Playwright not installed or failed — return what we have (partial)
-        # and warn the user that the list is incomplete.
-        if titles:
-            logger.warning(
-                "Spotify: returning partial list (%d tracks, total=%s) — "
-                "Playwright fallback failed: %s",
-                len(titles), total, e
-            )
-            return titles
-        # No tracks at all and Playwright failed -> raise the original error.
-        raise ValueError(
-            f"Errore nell'importazione da Spotify: {e}\n\n"
-            "Possibili cause:\n"
-            "- Playlist privata (deve essere pubblica)\n"
-            "- URL non valido\n"
-            "- Problema di connessione o firewall"
-        )
+    except Exception as e:
+        logger.warning("Spotify Playwright fallback failed: %s", e)
+
+    raise ValueError(
+        "Errore nell'importazione da Spotify.\n\n"
+        "Possibili cause:\n"
+        "- Playlist privata (deve essere pubblica)\n"
+        "- URL non valido\n"
+        "- Problema di connessione o firewall"
+    )
 
 
-def _parse_spotify_embed(html: str) -> Tuple[List[str], Optional[int]]:
-    """Parse Spotify embed HTML to extract track info.
+def _spotify_webapi_all_tracks(access_token: str, playlist_id: str) -> List[str]:
+    """Paginate the Spotify Web API to get every track in a playlist.
+
+    Uses the anonymous accessToken from the embed page (read-only public
+    data). Spotify aggressively rate-limits the anonymous token, so this
+    function NEVER waits more than a few seconds on a 429 — if the first
+    page is rate-limited it returns [] immediately so the caller falls back
+    to the embed trackList (100 tracks). If the first page succeeds but a
+    later page is rate-limited, it returns what it has so far (partial, but
+    more than the embed alone).
+    """
+    import time as _time
+    api_base = (
+        f"https://api.spotify.com/v1/playlists/{playlist_id}/tracks"
+        f"?limit=100&fields(total,next,items(track(name,artists(name))))"
+    )
+    headers = {"Authorization": f"Bearer {access_token}"}
+    all_titles: List[str] = []
+
+    def _fetch(url: str, allow_wait: bool = True) -> Optional[dict]:
+        """Fetch one page. Returns None on rate-limit (caller falls back).
+        On a 429, waits at most 3s (if allow_wait) then gives up — Spotify's
+        anonymous-token Retry-After can be absurdly long (17h+), so we never
+        block the user."""
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            return json.loads(urllib.request.urlopen(req, timeout=15).read().decode())
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                wait = int(e.headers.get("Retry-After", "0"))
+                if allow_wait and wait <= 3:
+                    logger.info("Spotify API 429: waiting %ds", wait)
+                    _time.sleep(wait + 1)
+                    return _fetch(url, allow_wait=False)
+                logger.warning("Spotify API 429 (Retry-After=%ds) — giving up", wait)
+                return None
+            raise
+        except Exception as e:
+            logger.warning("Spotify API fetch error: %s", e)
+            return None
+
+    # First page — if this is rate-limited, bail immediately.
+    data = _fetch(api_base + "&offset=0", allow_wait=True)
+    if data is None:
+        return []  # caller falls back to embed trackList
+    total = data.get("total", 0)
+    for item in data.get("items", []):
+        t = item.get("track") or {}
+        name = t.get("name", "")
+        artists = ", ".join(a.get("name", "") for a in t.get("artists", []) if a.get("name"))
+        if name:
+            all_titles.append(f"{artists} - {name}" if artists else name)
+    logger.info("Spotify Web API page 1: %d items, total=%d", len(all_titles), total)
+
+    # Paginate — if any page is rate-limited, return what we have so far.
+    offset = 100
+    while offset < (total or 0):
+        _time.sleep(0.5)
+        data = _fetch(api_base + f"&offset={offset}", allow_wait=False)
+        if data is None:
+            logger.warning("Spotify Web API: returning partial %d/%d tracks (rate-limited)",
+                           len(all_titles), total)
+            break
+        items = data.get("items", [])
+        if not items:
+            break
+        for item in items:
+            t = item.get("track") or {}
+            name = t.get("name", "")
+            artists = ", ".join(a.get("name", "") for a in t.get("artists", []) if a.get("name"))
+            if name:
+                all_titles.append(f"{artists} - {name}" if artists else name)
+        offset += 100
+
+    return all_titles
+
+
+def _parse_spotify_embed(html: str) -> Tuple[List[str], Optional[int], Optional[str]]:
+    """Parse Spotify embed HTML to extract track info + the anonymous access
+    token Spotify embeds for the player.
 
     Spotify embed JSON structure (current):
-      entity.trackList[i].title = track name
-      entity.trackList[i].subtitle = artist name(s)
-      entity.totalLength = declared total number of tracks in the playlist
-        (the embed only server-renders the first ~100; the rest are
-        lazy-loaded on scroll). We return this count so the caller can
-        decide whether to fall back to Playwright.
-
-    NOTE: The 'title'/'subtitle' fields are used in the embed page,
-    NOT 'trackName'/'artistName'/'name'/'artists' as in the full Spotify app.
+      props.pageProps.state.data.entity.trackList[i].title = track name
+      props.pageProps.state.data.entity.trackList[i].subtitle = artist name(s)
+      props.pageProps.state.settings.session.accessToken = anonymous token
+        (read-only public data) that the caller can use with the Spotify Web
+        API to paginate EVERY track in the playlist (the embed only server-
+        renders the first ~100).
 
     Returns:
-        (titles, total): titles is the list of "Artist - Song" strings
-        parsed so far; total is the playlist's declared total track count
-        (from entity.totalLength / trackCount / total) when known, else None.
-        Regex-based fallback methods cannot determine the total, so they
-        return (titles, None).
+        (titles, total, access_token): titles is the list of "Artist - Song"
+        strings; total is the playlist's declared total (often None — Spotify
+        removed totalLength from the embed); access_token is the anonymous
+        token for the Web API fallback (None if not found).
     """
     titles: List[str] = []
     total: Optional[int] = None
+    access_token: Optional[str] = None
 
     # Method 1: __NEXT_DATA__ JSON — extract via known path
     json_match = re.search(
@@ -745,11 +820,18 @@ def _parse_spotify_embed(html: str) -> Tuple[List[str], Optional[int]]:
         try:
             data = json.loads(json_match.group(1))
 
+            # Extract the anonymous accessToken (for the Web API pagination).
+            try:
+                access_token = data['props']['pageProps']['state']['settings']['session']['accessToken']
+            except (KeyError, TypeError):
+                pass
+
             # Direct path: props.pageProps.state.data.entity.trackList
             try:
                 entity = data['props']['pageProps']['state']['data']['entity']
                 if entity and 'trackList' in entity:
-                    # Extract the declared total track count.
+                    # Extract the declared total track count (often absent on
+                    # the current embed — Spotify removed totalLength).
                     for _tot_key in ('totalLength', 'trackCount', 'total'):
                         _tot_val = entity.get(_tot_key)
                         if _tot_val is not None:
@@ -775,7 +857,7 @@ def _parse_spotify_embed(html: str) -> Tuple[List[str], Optional[int]]:
                                 "Spotify trackList: trovati %d brani (total=%s)",
                                 len(titles), total
                             )
-                            return titles, total
+                            return titles, total, access_token
             except (KeyError, TypeError) as e:
                 logger.warning("Spotify direct path failed: %s", e)
 
@@ -783,7 +865,7 @@ def _parse_spotify_embed(html: str) -> Tuple[List[str], Optional[int]]:
             tracks = _extract_spotify_tracks_recursive(data)
             if tracks:
                 logger.info("Spotify recursive: trovati %d brani", len(tracks))
-                return tracks, None
+                return tracks, None, access_token
 
         except (json.JSONDecodeError, KeyError) as e:
             logger.warning("Spotify __NEXT_DATA__ parse error: %s", e)
@@ -801,7 +883,7 @@ def _parse_spotify_embed(html: str) -> Tuple[List[str], Optional[int]]:
                 titles.append(f"{artist} - {song}")
         if titles:
             logger.info("Spotify regex title/subtitle: trovati %d brani", len(titles))
-            return titles, None
+            return titles, None, access_token
 
     # Method 3: Regex — try trackName/artistName (older Spotify format)
     track_names = re.findall(r'"trackName"\s*:\s*"([^"]+)"', html)
@@ -812,7 +894,7 @@ def _parse_spotify_embed(html: str) -> Tuple[List[str], Optional[int]]:
             titles.append(f"{artist_names[i]} - {track_names[i]}")
         if titles:
             logger.info("Spotify regex trackName: trovati %d brani", len(titles))
-            return titles, None
+            return titles, None, access_token
 
     # Method 4: Last resort — standalone title fields
     all_titles = re.findall(r'"title"\s*:\s*"([^"]+)"', html)
@@ -834,7 +916,7 @@ def _parse_spotify_embed(html: str) -> Tuple[List[str], Optional[int]]:
         )
 
     logger.info("Spotify: trovati %d brani", len(titles))
-    return titles, None
+    return titles, None, access_token
 
 
 def _extract_spotify_tracks_recursive(data, depth=0) -> List[str]:
