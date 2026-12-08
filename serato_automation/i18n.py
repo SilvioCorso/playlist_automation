@@ -159,6 +159,52 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "dup_adv_busy": "Fuzzy duplicate scan in progress… please wait, this may take a few seconds on large libraries.",
         "dup_adv_show_versioned": "Show versioned duplicates too",
         "dup_adv_show_versioned_tt": "When OFF (default), groups whose tracks differ only by a version tag like (v1), (v2), (v3) are hidden — multiple versions of the same rip are treated as an intentional choice, not duplicates. Tick this to include them.",
+        "dup_adv_filter_label": "Versioned",
+        "dup_adv_filter_non_versioned": "Show only non-versioned",
+        "dup_adv_filter_all": "Show all duplicates",
+        "dup_adv_filter_versioned_only": "Show only versioned",
+        "dup_adv_filter_tt": "Non-versioned (default): hides groups where EVERY track carries a version tag like (v1), (v2), (instr) — those are intentional versions, not duplicates.\nShow all: every group, versioned or not.\nShow only versioned: only the intentional version sets (so you can review/curate them).",
+        "dup_adv_sort_label": "Sort",
+        "dup_adv_sort_az": "A→Z",
+        "dup_adv_sort_za": "Z→A",
+        "dup_adv_sort_tt": "Sort the accordion groups alphabetically by title (ascending or descending). The default on every scan is A→Z.",
+        "dup_adv_guide_btn": "? How to version",
+        "dup_adv_guide_btn_tt": "Open a short guide explaining how to turn a group of normal duplicates into versioned duplicates (so the accordion is hidden by default).",
+        "dup_adv_guide_title": "Versioned duplicates — how to",
+        "dup_adv_guide_heading": "Turning normal duplicates into versioned duplicates",
+        "dup_adv_guide_body": (
+            "<p>A <b>versioned duplicate</b> is a group of tracks that are intentionally "
+            "kept together as different versions of the same song — e.g. multiple "
+            "rips, an instrumental, or numbered edits. When <i>every</i> track in a "
+            "group carries a version tag, the accordion is hidden by default (the "
+            "group is treated as an intentional set, not a duplicate to clean up).</p>"
+            "<p><b>Recognised version tags</b> (case-insensitive, inside parentheses):</p>"
+            "<ul>"
+            "<li><code>(v1)</code>, <code>(v2)</code>, <code>(v3)</code> … <code>(v99)</code> — numbered versions</li>"
+            "<li><code>(instr)</code> — instrumental version</li>"
+            "<li><code>(v8 pippo)</code> — a version tag plus free text still counts as versioned</li>"
+            "</ul>"
+            "<p><b>How to version a group</b></p>"
+            "<ol>"
+            "<li>Open <b>Advanced Duplicates</b> and expand the group you want to version.</li>"
+            "<li>Edit each track's <b>Title</b> field so it ends with a version tag in "
+            "parentheses — e.g. rename the three copies to:<br>"
+            "<code>Hit The Road Jack (v1)</code><br>"
+            "<code>Hit The Road Jack (v2)</code><br>"
+            "<code>Hit The Road Jack (v3)</code></li>"
+            "<li>Press <b>Enter</b> after each edit — the title is auto-saved to the "
+            "audio file and to Serato's database.</li>"
+            "<li>Once <i>every</i> track in the group carries a version tag, the group "
+            "becomes versioned and the accordion disappears from the default view.</li>"
+            "</ol>"
+            "<p><b>Important — the ALL rule</b></p>"
+            "<p>If even ONE track in the group does NOT carry a version tag (e.g. "
+            "<code>Hit The Road Jack (pippo)</code>), the whole group stays visible as "
+            "normal duplicates. To hide it, every member must be tagged.</p>"
+            "<p><b>Reviewing versioned groups</b></p>"
+            "<p>Switch the <b>Versioned</b> dropdown to <i>Show only versioned</i> to "
+            "see and curate your intentional version sets.</p>"
+        ),
         "sort_acc_asc": "Sort accordions A→Z",
         "sort_acc_desc": "Sort accordions Z→A",
         "busy_delete": "Deleting track… cleaning Serato database (please wait).",
@@ -598,6 +644,52 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "dup_adv_busy": "Scansione duplicati in corso… attendere pazientemente, su librerie grandi può richiedere alcuni secondi.",
         "dup_adv_show_versioned": "Mostra anche i duplicati versionati",
         "dup_adv_show_versioned_tt": "Quando è OFF (predefinito), i gruppi le cui tracce differiscono solo per un tag di versione come (v1), (v2), (v3) vengono nascosti: più versioni dello stesso brano sono considerate una scelta intenzionale, non duplicati. Attivalo per includerli.",
+        "dup_adv_filter_label": "Versionati",
+        "dup_adv_filter_non_versioned": "Mostra solo non versionati",
+        "dup_adv_filter_all": "Mostra tutti i duplicati",
+        "dup_adv_filter_versioned_only": "Mostra solo versionati",
+        "dup_adv_filter_tt": "Non versionati (predefinito): nasconde i gruppi in cui OGNI traccia ha un tag di versione come (v1), (v2), (instr) — sono versioni intenzionali, non duplicati.\nMostra tutti: ogni gruppo, versionato o no.\nMostra solo versionati: solo i gruppi di versioni intenzionali (per rivederli/curarli).",
+        "dup_adv_sort_label": "Ordina",
+        "dup_adv_sort_az": "A→Z",
+        "dup_adv_sort_za": "Z→A",
+        "dup_adv_sort_tt": "Ordina i gruppi accordion alfabeticamente per titolo (crescente o decrescente). L'ordinamento predefinito ad ogni scansione è A→Z.",
+        "dup_adv_guide_btn": "? Come versionare",
+        "dup_adv_guide_btn_tt": "Apre una breve guida che spiega come trasformare un gruppo di duplicati normali in duplicati versionati (così l'accordion viene nascosto di default).",
+        "dup_adv_guide_title": "Duplicati versionati — come fare",
+        "dup_adv_guide_heading": "Trasformare duplicati normali in duplicati versionati",
+        "dup_adv_guide_body": (
+            "<p>Un <b>duplicato versionato</b> è un gruppo di tracce tenute insieme "
+            "intenzionalmente come versioni diverse dello stesso brano — es. più rip, "
+            "una strumentale, o edit numerati. Quando <i>ogni</i> traccia del gruppo "
+            "ha un tag di versione, l'accordion viene nascosto di default (il gruppo "
+            "è trattato come un set intenzionale, non come un duplicato da pulire).</p>"
+            "<p><b>Tag di versione riconosciuti</b> (maiuscole/minuscole ignorate, dentro parentesi):</p>"
+            "<ul>"
+            "<li><code>(v1)</code>, <code>(v2)</code>, <code>(v3)</code> … <code>(v99)</code> — versioni numerate</li>"
+            "<li><code>(instr)</code> — versione strumentale</li>"
+            "<li><code>(v8 pippo)</code> — un tag di versione più testo libero vale comunque come versionato</li>"
+            "</ul>"
+            "<p><b>Come versionare un gruppo</b></p>"
+            "<ol>"
+            "<li>Apri <b>Duplicati avanzati</b> ed espandi il gruppo che vuoi versionare.</li>"
+            "<li>Modifica il campo <b>Titolo</b> di ogni traccia in modo che finisca con "
+            "un tag di versione tra parentesi — es. rinomina le tre copie in:<br>"
+            "<code>Hit The Road Jack (v1)</code><br>"
+            "<code>Hit The Road Jack (v2)</code><br>"
+            "<code>Hit The Road Jack (v3)</code></li>"
+            "<li>Premi <b>Invio</b> dopo ogni modifica — il titolo viene auto-salvato sul "
+            "file audio e nel database di Serato.</li>"
+            "<li>Quando <i>ogni</i> traccia del gruppo ha un tag di versione, il gruppo "
+            "diventa versionato e l'accordion sparirà dalla vista predefinita.</li>"
+            "</ol>"
+            "<p><b>Importante — la regola TUTTI</b></p>"
+            "<p>Se anche UNA sola traccia del gruppo NON ha un tag di versione (es. "
+            "<code>Hit The Road Jack (pippo)</code>), tutto il gruppo rimane visibile "
+            "come duplicato normale. Per nasconderlo, ogni membro deve essere taggato.</p>"
+            "<p><b>Rivedere i gruppi versionati</b></p>"
+            "<p>Imposta il dropdown <b>Versionati</b> su <i>Mostra solo versionati</i> "
+            "per vedere e curare i tuoi set di versioni intenzionali.</p>"
+        ),
         "sort_acc_asc": "Ordina accordion A→Z",
         "sort_acc_desc": "Ordina accordion Z→A",
         "busy_delete": "Eliminazione traccia in corso… pulizia database Serato (attendere).",

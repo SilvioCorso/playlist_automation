@@ -605,8 +605,8 @@ class MainWindow(QMainWindow):
             self._fs_menu.addAction(tr("btn_duplicates"), self._find_duplicates)
             self._fs_menu.addAction(tr("btn_duplicates_advanced"), self._find_advanced_duplicates)
             self._fs_menu.addSeparator()
-            self._fs_menu.addAction(tr("sort_acc_asc"), lambda: self._sort_accordion_groups(True))
-            self._fs_menu.addAction(tr("sort_acc_desc"), lambda: self._sort_accordion_groups(False))
+            self._fs_menu.addAction(tr("sort_acc_asc"), lambda: self._sort_via_menu(True))
+            self._fs_menu.addAction(tr("sort_acc_desc"), lambda: self._sort_via_menu(False))
             self._fs_menu.addSeparator()
             self._fs_menu.addAction(tr("edit_save_all_btn"), self._editing_save_all)
             self._fs_menu.addAction(tr("edit_update_serato_btn"), self._update_serato_database)
@@ -827,13 +827,10 @@ class MainWindow(QMainWindow):
         set_button_alt(self._btn_duplicates_adv, "btn_duplicates_advanced_tt")
         self._btn_duplicates_adv.clicked.connect(self._find_advanced_duplicates)
         row1.addWidget(self._btn_duplicates_adv)
-
-        # Checkbox: include (v1)/(v2)/(v3) versioned duplicates (default OFF).
-        self._chk_dup_versioned = QCheckBox(tr("dup_adv_show_versioned"))
-        self._chk_dup_versioned.setToolTip(tr("dup_adv_show_versioned_tt"))
-        self._chk_dup_versioned.setChecked(bool(self.config.get("dup_adv_show_versioned", False)))
-        self._chk_dup_versioned.toggled.connect(self._on_dup_versioned_toggled)
-        row1.addWidget(self._chk_dup_versioned)
+        # NOTE: the versioned filter + sort controls now live in the EDITING
+        # tab toolbar (_build_editing_tab) so they stay visible in fullscreen
+        # too (the tools panel is hidden in fullscreen). They were a checkbox
+        # here before; now they are a 3-option dropdown + sort dropdown there.
         row1.addStretch()
         outer.addWidget(maint_w)
 
@@ -1104,6 +1101,48 @@ class MainWindow(QMainWindow):
         self.editing_status.setStyleSheet("color: #7f8c8d; font-weight: bold;")
         top.addWidget(self.editing_status)
         top.addStretch()
+
+        # --- Advanced-Duplicates controls (always visible: normal + fullscreen) ---
+        # The versioned filter (was a checkbox in the tools panel, hidden in
+        # fullscreen) + the accordion sort + a "how to version" guide button.
+        # All three live HERE in the editing toolbar so they are reachable in
+        # both normal and fullscreen mode.
+        top.addWidget(_vline())
+
+        lbl_ver = QLabel(tr("dup_adv_filter_label"))
+        lbl_ver.setStyleSheet("color: #7f8c8d; font-weight: bold;")
+        top.addWidget(lbl_ver)
+        self._cmb_dup_versioned = QComboBox()
+        self._cmb_dup_versioned.setToolTip(tr("dup_adv_filter_tt"))
+        # Index 0 = non-versioned (default), 1 = all, 2 = versioned-only.
+        self._cmb_dup_versioned.addItem(tr("dup_adv_filter_non_versioned"), "non_versioned")
+        self._cmb_dup_versioned.addItem(tr("dup_adv_filter_all"), "all")
+        self._cmb_dup_versioned.addItem(tr("dup_adv_filter_versioned_only"), "versioned")
+        # Migrate the old bool config key -> new string key.
+        _vf = self.config.get("dup_adv_filter")
+        if _vf not in ("non_versioned", "all", "versioned"):
+            _vf = "all" if self.config.get("dup_adv_show_versioned", False) else "non_versioned"
+            self.config["dup_adv_filter"] = _vf
+        self._cmb_dup_versioned.setCurrentIndex(
+            {"non_versioned": 0, "all": 1, "versioned": 2}.get(_vf, 0))
+        self._cmb_dup_versioned.currentIndexChanged.connect(self._on_dup_versioned_filter_changed)
+        top.addWidget(self._cmb_dup_versioned)
+
+        lbl_sort = QLabel(tr("dup_adv_sort_label"))
+        lbl_sort.setStyleSheet("color: #7f8c8d; font-weight: bold;")
+        top.addWidget(lbl_sort)
+        self._cmb_dup_sort = QComboBox()
+        self._cmb_dup_sort.setToolTip(tr("dup_adv_sort_tt"))
+        self._cmb_dup_sort.addItem(tr("dup_adv_sort_az"), True)   # ascending
+        self._cmb_dup_sort.addItem(tr("dup_adv_sort_za"), False)  # descending
+        self._cmb_dup_sort.currentIndexChanged.connect(self._on_dup_sort_changed)
+        top.addWidget(self._cmb_dup_sort)
+
+        self._btn_dup_guide = QPushButton(tr("dup_adv_guide_btn"))
+        set_button_alt(self._btn_dup_guide, "dup_adv_guide_btn_tt")
+        self._btn_dup_guide.clicked.connect(self._open_versioned_guide)
+        top.addWidget(self._btn_dup_guide)
+
         ed_layout.addLayout(top)
 
         note = QLabel(tr("edit_serato_note"))
@@ -2087,30 +2126,66 @@ class MainWindow(QMainWindow):
     # Advanced Duplicates (fuzzy title clustering + accordion UI)
     # ------------------------------------------------------------------
 
-    def _on_dup_versioned_toggled(self, checked):
-        """Persist the 'show versioned duplicates' checkbox and re-run the scan
-        so the accordion reflects the new setting immediately."""
-        self.config["dup_adv_show_versioned"] = bool(checked)
+    def _on_dup_versioned_filter_changed(self, _index: int):
+        """Persist the versioned-filter dropdown choice and re-run the scan so
+        the accordion reflects the new filter immediately (with a default A→Z
+        sort, per the spec)."""
+        val = self._cmb_dup_versioned.currentData() or "non_versioned"
+        self.config["dup_adv_filter"] = val
+        # Keep the old bool key in sync for any code that still reads it.
+        self.config["dup_adv_show_versioned"] = (val == "all")
         try:
             save_config(self.config)
         except Exception:
             pass
+        # Changing the filter always re-scans (even if not currently in
+        # duplicates_adv mode — so the user can switch filter then click the
+        # button). If already viewing, refresh now.
         if getattr(self, "_editing_mode", "") == "duplicates_adv":
             self._find_advanced_duplicates()
 
+    def _on_dup_sort_changed(self, _index: int):
+        """Sort dropdown changed -> re-sort the accordion groups now."""
+        if getattr(self, "_editing_mode", "") != "duplicates_adv":
+            return
+        ascending = self._cmb_dup_sort.currentData()
+        if ascending is None:
+            ascending = True
+        self._sort_accordion_groups(bool(ascending))
+
+    def _sort_via_menu(self, ascending: bool):
+        """Sort via the fullscreen Actions menu -> sort + sync the dropdown so
+        its state matches the visible order."""
+        self._sort_accordion_groups(ascending)
+        if hasattr(self, "_cmb_dup_sort"):
+            self._cmb_dup_sort.blockSignals(True)
+            self._cmb_dup_sort.setCurrentIndex(0 if ascending else 1)
+            self._cmb_dup_sort.blockSignals(False)
+
+    def _open_versioned_guide(self):
+        """Open the 'how to version duplicates' instructions modal."""
+        from serato_automation.ui_main.dialogs import VersionedGuideDialog
+        VersionedGuideDialog(self, theme=self._current_theme).exec()
+
     def _find_advanced_duplicates(self):
         """Cluster the library by fuzzy title similarity and show one accordion
-        group per cluster (all collapsed), with a similarity % per track."""
+        group per cluster (all collapsed), with a similarity % per track.
+
+        On every scan the accordion is sorted A→Z by default (per the user's
+        spec); the sort dropdown is reset to A→Z too so its state matches the
+        visible order."""
         if not self.library_tracks:
             QMessageBox.warning(self, tr("title_attention"), tr("msg_scan_first"))
             return
 
-        show_versioned = bool(self.config.get("dup_adv_show_versioned", False))
+        versioned_filter = self.config.get("dup_adv_filter", "non_versioned")
+        if versioned_filter not in ("non_versioned", "all", "versioned"):
+            versioned_filter = "non_versioned"
 
         def work():
             from serato_automation.duplicate_finder import find_advanced_duplicates
             return find_advanced_duplicates(self.library_tracks, min_similarity=80,
-                                            show_versioned=show_versioned)
+                                            versioned_filter=versioned_filter)
 
         groups = self._run_busy(tr("dup_adv_busy"), work)
         if not groups:
@@ -2136,6 +2211,13 @@ class MainWindow(QMainWindow):
         self._btn_update_serato.setEnabled(True)
         self.tabs.setTabEnabled(2, True)
         self.tabs.setCurrentIndex(2)
+        # Default alphabetical sort on every scan + reset the sort dropdown to
+        # match (block signals so we don't re-trigger _on_dup_sort_changed).
+        self._sort_accordion_groups(True)
+        if hasattr(self, "_cmb_dup_sort"):
+            self._cmb_dup_sort.blockSignals(True)
+            self._cmb_dup_sort.setCurrentIndex(0)  # A→Z
+            self._cmb_dup_sort.blockSignals(False)
 
     def _sort_accordion_groups(self, ascending: bool):
         """Sort the accordion group widgets by their representative title

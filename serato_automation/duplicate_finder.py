@@ -75,40 +75,80 @@ def _segments_normalized(raw_title: str) -> set:
 
 _VERSION_RE = re.compile(r"\(\s*v\s*\d+\s*\)", re.IGNORECASE)
 
+# A version tag is the word 'instr' OR 'v' followed by digits (v1, v2, ... v99).
+# Matched case-insensitively on word boundaries so 'v1' inside '(v1)' or
+# '(v8 pippo)' hits, but 'pippo' (no version word) does not.
+_VERSION_TAG_RE = re.compile(r"\b(?:instr|v\d+)\b", re.IGNORECASE)
+
+
+def _is_versioned_title(raw_title: str) -> bool:
+    """True if the title has a parenthetical that contains a version tag.
+
+    Version tags (case-insensitive, word-bounded inside the parentheses):
+      'instr'            — e.g. 'Song (instr)'
+      'v1', 'v2', ...    — e.g. 'Song (v1)', 'Song (v2)'
+
+    The tag may be accompanied by other text inside the SAME parens:
+      'Song (v8 pippo)'  -> versioned (contains 'v8')
+      'Song (pippo v2)'  -> versioned (contains 'v2')
+      'Song (pippo)'     -> NOT versioned (no version word)
+      'Song (Official Video)' -> NOT versioned
+
+    Only parentheticals are scanned, so a bare 'v1' in the title body (outside
+    parens) does NOT count — the version marker must be a tagged suffix.
+    """
+    if not raw_title:
+        return False
+    for paren in re.finditer(r"\([^)]*\)", raw_title):
+        inner = paren.group()[1:-1]  # strip the ( )
+        if _VERSION_TAG_RE.search(inner):
+            return True
+    return False
+
 
 def _is_versioned_group(raw_titles: List[str]) -> bool:
-    """A group is 'versioned duplicates' when every member's title differs
-    ONLY by a (vN) version tag — i.e. after stripping '(v1)','(v2)',... the
-    titles normalise to the same string. Such groups are intentional versions
-    (the user deliberately kept multiple rips), not real duplicates.
+    """A group is 'versioned duplicates' when EVERY member is a versioned
+    title — i.e. each member carries a version tag (instr, v1, v2, ...) in a
+    parenthetical. Such groups are intentional versions (the user deliberately
+    kept multiple rips), not real duplicates.
 
-    The check runs on the RAW titles because _dup_norm already strips ALL
-    parentheticals (including the version tag), so the (vN) marker would be
-    gone by the time we look at the normalised form.
+    ALL-members rule (per the user's spec):
+      [(v1), (v2), (v3)]            -> versioned  (all carry a tag)
+      [(v1), (v2), (v3), (pippo)]   -> NOT versioned (pippo has no tag) ->
+                                      the whole group shows as normal dups
+      [(v1), (v2), (v3), (v8 pippo)]-> versioned  (v8 pippo carries v8)
+
+    The clustering already guarantees every member normalises to the same song
+    title (parentheticals stripped), so we do NOT need to re-check title
+    equality here — only the presence of a version tag on every member.
     """
     if not raw_titles:
         return False
-    # At least one member must carry a (vN) version tag.
-    if not any(_VERSION_RE.search(rt or "") for rt in raw_titles):
-        return False
-    stripped = [_dup_norm(_VERSION_RE.sub("", rt or "")) for rt in raw_titles]
-    first = stripped[0]
-    if not first:
-        return False
-    return all(s == first for s in stripped)
+    return all(_is_versioned_title(rt or "") for rt in raw_titles)
 
 
 def find_advanced_duplicates(
     tracks: List[LibraryTrack],
     min_similarity: int = 75,
-    show_versioned: bool = False,
+    versioned_filter: str = "non_versioned",
 ) -> List[Dict]:
     """Cluster *tracks* whose normalised title is a substring of another's.
 
     Returns groups with >= 2 members, each::
         { "representative_title": str, "count": int,
           "tracks": [(LibraryTrack, int)] }
+
+    *versioned_filter* controls which clusters are emitted:
+      "non_versioned"  — only groups that are NOT all-versioned (default).
+                         Intentional version sets (every member tagged v1/v2/
+                         instr/...) are hidden; real duplicates are shown.
+      "all"            — every cluster (versioned + non-versioned).
+      "versioned"      — only all-versioned clusters (the intentional
+                         version sets), so the user can review/curate them.
     """
+    # Backward compat: accept the old bool show_versioned if a bool is passed.
+    if isinstance(versioned_filter, bool):
+        versioned_filter = "all" if versioned_filter else "non_versioned"
     # 1) Normalise each title; keep tracks with a >=2-token normalised title.
     items: List[Tuple[LibraryTrack, str]] = []  # (track, norm_title)
     for t in tracks:
@@ -230,12 +270,18 @@ def find_advanced_duplicates(
             members_scored.append((t, score))
         members_scored.sort(key=lambda x: -x[1])
 
-        # Versioned-duplicates exclusion: if every member differs only by a
-        # (vN) version tag, the group is intentional versions, not real
-        # duplicates -> skip unless the user opted to show them.
-        if not show_versioned:
+        # Versioned-duplicates filter (3-way):
+        #   "non_versioned" -> skip all-versioned groups (default: hide
+        #                      intentional version sets, show real dups).
+        #   "all"           -> keep every group.
+        #   "versioned"     -> skip NON-versioned groups (show only the
+        #                      intentional version sets, for curation).
+        if versioned_filter != "all":
             member_raws = [items[m][0].title or "" for m in members]
-            if _is_versioned_group(member_raws):
+            is_ver = _is_versioned_group(member_raws)
+            if versioned_filter == "non_versioned" and is_ver:
+                continue
+            if versioned_filter == "versioned" and not is_ver:
                 continue
 
         groups.append({

@@ -129,6 +129,55 @@ class FormatGuideDialog(QDialog):
 
 
 # ===================================================================
+# Versioned-duplicates guide dialog
+# ===================================================================
+
+class VersionedGuideDialog(QDialog):
+    """Modal explaining how to turn a group of normal duplicates into
+    versioned duplicates (so the accordion is hidden by default)."""
+
+    def __init__(self, parent=None, theme: str = "light"):
+        super().__init__(parent)
+        self.setWindowTitle(tr("dup_adv_guide_title"))
+        self.setMinimumSize(620, 560)
+        self.resize(680, 600)
+        self._is_dark = (theme == "dark")
+        p = ui_theme.palette(self._is_dark)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        title = QLabel(tr("dup_adv_guide_heading"))
+        title.setFont(QFont("Segoe UI", 14, QFont.Weight.Bold))
+        title.setStyleSheet(f"color: {p['accent']};")
+        layout.addWidget(title)
+
+        body = QLabel(tr("dup_adv_guide_body"))
+        body.setWordWrap(True)
+        body.setTextFormat(Qt.TextFormat.RichText)
+        body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        body.setStyleSheet(
+            f"background: {p['panel_alt']}; border: 1px solid {p['border']}; "
+            f"border-radius: 6px; padding: 14px; font-size: 11px; "
+            f"color: {p['text']};"
+        )
+        layout.addWidget(body, stretch=1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_close = QPushButton(tr("btn_close"))
+        set_button_alt(btn_close, "btn_close_tt")
+        btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+        try:
+            ui_theme.apply_themed_dialog(self, self._is_dark)
+        except Exception:
+            pass
+
+
+# ===================================================================
 # Clean Library search dialog
 # ===================================================================
 
