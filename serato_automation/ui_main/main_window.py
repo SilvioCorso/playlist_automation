@@ -2821,15 +2821,21 @@ class MainWindow(QMainWindow):
             self.search_status.setStyleSheet("color: #c0392b; font-weight: bold;")
             return
 
-        # A track matches if ANY typed word is found in its title OR artist
-        # (case-insensitive substring match). The work is O(n*words) on the
-        # library — fast enough that we don't need a worker thread (the same
-        # pattern as _find_duplicates / _clean_library's in-memory filter).
+        # A track matches if ALL typed words are found somewhere in its
+        # combined title+artist text (case-insensitive substring match, AND
+        # logic). Each word can appear in either the title or the artist —
+        # what matters is that every word is present somewhere.
+        # Examples with query "ciao remix":
+        #   "cCiAoO remix"           -> both present -> MATCH
+        #   "abrtaciaoe bremixe"     -> "ciao" in title, "remix" in artist -> MATCH
+        #   "piriCiaogRemixg3"       -> both in the same field -> MATCH
+        #   "remix super (ciaodaji)" -> both present -> MATCH
+        #   "test ciao"              -> only "ciao", no "remix" -> NO MATCH
+        #   "remix prova"            -> only "remix", no "ciao" -> NO MATCH
         matches = []
         for t in self.library_tracks:
-            title = (t.title or "").lower()
-            artist = (t.artist or "").lower()
-            if any(w in title or w in artist for w in words):
+            combined = ((t.title or "") + " " + (t.artist or "")).lower()
+            if all(w in combined for w in words):
                 matches.append(t)
 
         # Flush any pending debounced auto-save BEFORE rebuilding the table —
