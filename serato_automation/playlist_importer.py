@@ -438,8 +438,30 @@ def _youtube_expected_video_count(data: dict) -> Optional[int]:
     return None
 
 
+def _yt_extract_cont_token(node: dict) -> str:
+    """Extract a continuation token from a continuationItemViewModel or
+    continuationItemRenderer node. Handles the nested innertubeCommand path:
+      continuationItemViewModel.continuationCommand.innertubeCommand.continuationCommand.token
+    """
+    cmd = node.get("continuationEndpoint") or node.get("continuationCommand", {})
+    if "innertubeCommand" in cmd:
+        cmd = cmd["innertubeCommand"]
+    cont = cmd.get("continuationCommand") or cmd.get("nextContinuationData") or {}
+    return cont.get("token") or cont.get("continuation") or ""
+
+
 def _youtube_continuation_token(data: dict) -> str:
-    """Extract browse continuation token when playlist has more pages."""
+    """Extract browse continuation token when playlist has more pages.
+
+    YouTube has TWO continuation points:
+    1. INSIDE itemSectionRenderer.contents (the LAST item) — this is the
+       REAL video continuation (loads the next 100 playlist videos).
+    2. In sectionListRenderer.contents[1+] — this is a SHELF continuation
+       (loads related playlists, NOT more videos).
+
+    The previous code looked at #2 (wrong token -> shelf response). Now we
+    look at #1 first (the correct video continuation), falling back to #2.
+    """
     try:
         sections = (
             data["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]
@@ -448,18 +470,27 @@ def _youtube_continuation_token(data: dict) -> str:
     except (KeyError, IndexError, TypeError):
         return ""
 
+    # Priority 1: look INSIDE itemSectionRenderer.contents for a
+    # continuationItemViewModel at the end (the real video continuation).
+    for section in sections:
+        isr = section.get("itemSectionRenderer")
+        if not isr:
+            continue
+        for item in isr.get("contents", []):
+            for key in ("continuationItemRenderer", "continuationItemViewModel"):
+                if key in item:
+                    tok = _yt_extract_cont_token(item[key])
+                    if tok:
+                        return tok
+
+    # Priority 2 (fallback): top-level sectionListRenderer contents.
     for section in sections:
         for key in ("continuationItemRenderer", "continuationItemViewModel"):
             if key not in section:
                 continue
-            node = section[key]
-            cmd = node.get("continuationEndpoint") or node.get("continuationCommand", {})
-            if "innertubeCommand" in cmd:
-                cmd = cmd["innertubeCommand"]
-            cont = cmd.get("continuationCommand") or cmd.get("nextContinuationData") or {}
-            token = cont.get("token") or cont.get("continuation")
-            if token:
-                return token
+            tok = _yt_extract_cont_token(section[key])
+            if tok:
+                return tok
     return ""
 
 
@@ -525,7 +556,13 @@ def _fetch_youtube_continuation(token: str, playlist_id: str) -> dict:
 
 
 def _parse_youtube_continuation_response(data: dict) -> Tuple[List[str], str]:
-    """Parse innertube continuation response; return (tracks, next_token)."""
+    """Parse innertube continuation response; return (tracks, next_token).
+
+    Handles both the old format (playlistVideoRenderer items) and the new
+    format (lockupViewModel items, since YouTube changed the playlist page
+    structure in late 2025). Also extracts the next-page continuation token
+    from the last continuationItemViewModel in the response.
+    """
     titles: List[str] = []
     next_token = ""
 
@@ -537,14 +574,12 @@ def _parse_youtube_continuation_response(data: dict) -> Tuple[List[str], str]:
                 track = _parse_youtube_playlist_item(item)
                 if track:
                     titles.append(track)
+                # Check for a continuation token in this item (the last item
+                # in the list is typically a continuationItemViewModel with
+                # the next-page token).
                 for key in ("continuationItemRenderer", "continuationItemViewModel"):
                     if key in item:
-                        node = item[key]
-                        cmd = node.get("continuationEndpoint") or node.get("continuationCommand", {})
-                        if "innertubeCommand" in cmd:
-                            cmd = cmd["innertubeCommand"]
-                        cont_cmd = cmd.get("continuationCommand") or {}
-                        tok = cont_cmd.get("token")
+                        tok = _yt_extract_cont_token(item[key])
                         if tok:
                             next_token = tok
 
