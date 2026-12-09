@@ -181,20 +181,31 @@ class MainWindow(QMainWindow):
         if row < 0:
             return None
         src = self._player_current_source
-        if src == "editing" and hasattr(self, "editing_table"):
-            w = self.editing_table.cellWidget(row, E_COL_PLAYER)
-            if isinstance(w, PlayerCellWidget):
-                return w
+        if src == "editing":
+            if hasattr(self, "editing_table"):
+                w = self.editing_table.cellWidget(row, E_COL_PLAYER)
+                if isinstance(w, PlayerCellWidget):
+                    return w
+            # The shared "editing" source also covers the Library Search tab —
+            # check its table if the editing_table didn't have the widget.
+            if hasattr(self, "search_table"):
+                w = self.search_table.cellWidget(row, E_COL_PLAYER)
+                if isinstance(w, PlayerCellWidget):
+                    return w
         elif src == "results":
             w = self.results_table.get_player_widget(row)
             if w:
                 return w
-        # Fallback scan: try results first, then editing.
+        # Fallback scan: try results first, then editing, then search.
         w = self.results_table.get_player_widget(row)
         if w:
             return w
         if hasattr(self, "editing_table"):
             w = self.editing_table.cellWidget(row, E_COL_PLAYER)
+            if isinstance(w, PlayerCellWidget):
+                return w
+        if hasattr(self, "search_table"):
+            w = self.search_table.cellWidget(row, E_COL_PLAYER)
             if isinstance(w, PlayerCellWidget):
                 return w
         return None
@@ -742,6 +753,20 @@ class MainWindow(QMainWindow):
         self.tabs.setTabToolTip(1, tr("tab_results_tt"))
         self.tabs.setTabText(2, tr("tab_editing"))
         self.tabs.setTabToolTip(2, tr("tab_editing_tt"))
+        # Library Search tab — re-translate its label + tooltip + search bar.
+        for i in range(self.tabs.count()):
+            if self.tabs.tabText(i) in (tr("tab_search"), "Library Search", "Ricerca Libreria") \
+                    or getattr(self.tabs.widget(i), "_is_search_tab", False):
+                self.tabs.setTabText(i, tr("tab_search"))
+                self.tabs.setTabToolTip(i, tr("tab_search_tt"))
+                break
+        if hasattr(self, "search_input"):
+            self.search_input.setPlaceholderText(tr("search_ph"))
+        if hasattr(self, "btn_search"):
+            self.btn_search.setText(tr("search_btn"))
+            set_button_alt(self.btn_search, "search_btn_tt")
+        if hasattr(self, "search_table"):
+            self.search_table.setHorizontalHeaderLabels(self._editing_headers())
         self.results_table.retranslate_headers()
         if self.match_results:
             self.results_table.retranslate_content()
@@ -1081,6 +1106,95 @@ class MainWindow(QMainWindow):
         tabs.setTabToolTip(_i, tr("tab_editing_tt"))
         tabs.setTabEnabled(2, False)
 
+        # --- Library Search tab (search the whole library by title/artist) ---
+        # Shares the SAME editing column layout + auto-save / Hide / Delete /
+        # Player behaviours as the flat Editing table and the Advanced
+        # Duplicates accordion group tables (a separate widget so it doesn't
+        # interfere with the Editing tab's stack).
+        self._search_row_tracks = []
+        search_tab = QWidget()
+        # Mark this widget so the retranslate loop can find it by identity (the
+        # tab label is translated, so we can't rely on tabText() alone).
+        search_tab._is_search_tab = True
+        sl_layout = QVBoxLayout(search_tab)
+        sl_layout.setContentsMargins(6, 6, 6, 6)
+
+        # Search bar: input + button (Enter in the input also runs the search).
+        search_bar = QHBoxLayout()
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText(tr("search_ph"))
+        self.search_input.returnPressed.connect(self._run_library_search)
+        search_bar.addWidget(self.search_input, stretch=1)
+        self.btn_search = QPushButton(tr("search_btn"))
+        set_button_alt(self.btn_search, "search_btn_tt")
+        self.btn_search.setObjectName("primaryBtn")
+        self.btn_search.clicked.connect(self._run_library_search)
+        search_bar.addWidget(self.btn_search)
+        sl_layout.addLayout(search_bar)
+
+        # Status label: shows the match count (or an error / hint message).
+        self.search_status = QLabel("")
+        self.search_status.setStyleSheet("color: #7f8c8d; font-weight: bold;")
+        sl_layout.addWidget(self.search_status)
+
+        # Search results table — same column layout + editing behaviours as the
+        # flat editing table (auto-save on Enter, Hide, Delete, Player, column
+        # sort, column drag-reorder, shared column widths/order).
+        self.search_table = QTableWidget()
+        self.search_table.setColumnCount(E_NUM_COLS)
+        self.search_table.setHorizontalHeaderLabels(MainWindow._editing_headers())
+        self.search_table.verticalHeader().setVisible(False)
+        self.search_table.setEditTriggers(
+            QTableWidget.EditTrigger.DoubleClicked
+            | QTableWidget.EditTrigger.EditKeyPressed
+            | QTableWidget.EditTrigger.AnyKeyPressed
+        )
+        self.search_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.search_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectItems)
+        gh = self.search_table.horizontalHeader()
+        for c in range(E_NUM_COLS):
+            gh.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+        gh.setStretchLastSection(False)
+        gh.setSectionsMovable(True)
+        gh.setSectionsClickable(True)
+        gh.setSortIndicatorShown(True)
+        gh.sectionClicked.connect(lambda col: self._sort_editing_table(self.search_table, col))
+        # Auto-save: same itemChanged handler as the editing table — it
+        # resolves the right track list via the table that owns the item.
+        self.search_table.itemChanged.connect(self._on_editing_cell_changed)
+
+        # Default column widths (matches the editing table defaults; any saved
+        # column layout is applied on top via _apply_editing_layout below).
+        for col, w in [(E_COL_FILE, 200), (E_COL_TITLE, 230), (E_COL_ARTIST, 170),
+                       (E_COL_ALBUM, 170), (E_COL_GENRE, 130), (E_COL_BPM, 60),
+                       (E_COL_LABEL, 120), (E_COL_COMMENT, 150), (E_COL_HOTCUE, 70),
+                       (E_COL_LOCATION, 260), (E_COL_ACTION, 90), (E_COL_DELETE, 100),
+                       (E_COL_PLAYER, 141)]:
+            self.search_table.setColumnWidth(col, w)
+
+        # Restore the shared column order + widths (same layout as the editing
+        # table and every Advanced Duplicates accordion group table).
+        self._restoring_editing_cols = True
+        try:
+            self._apply_editing_layout(self.search_table)
+        finally:
+            self._restoring_editing_cols = False
+        # Propagate column moves/resizes from this table to all the others
+        # (and vice versa) so the column layout stays in sync across tables.
+        gh.sectionResized.connect(lambda *_, t=self.search_table: self._schedule_save_editing_columns(t))
+        gh.sectionMoved.connect(lambda *_, t=self.search_table: self._schedule_save_editing_columns(t))
+        # Make _sort_editing_table's track-collection logic find this table's
+        # tracks (it reads table._row_tracks_list first, falling back to the
+        # global self._row_tracks / accordion group data). Updated on every
+        # search so the sort key sees the current matches.
+        self.search_table._row_tracks_list = []
+
+        sl_layout.addWidget(self.search_table, stretch=1)
+
+        _si = tabs.addTab(search_tab, tr("tab_search"))
+        tabs.setTabToolTip(_si, tr("tab_search_tt"))
+        tabs.setTabEnabled(_si, False)
+
         return tabs
 
     def _build_editing_tab(self) -> QWidget:
@@ -1273,13 +1387,16 @@ class MainWindow(QMainWindow):
 
     def _all_editing_tables(self):
         """All QTableWidgets that share the editing column layout: the flat
-        editing table + every Advanced-Duplicates accordion group table.
+        editing table + the Library Search table + every Advanced-Duplicates
+        accordion group table.
 
         Filters out any table whose underlying C++ object has been destroyed
         (a Python ref can outlive the Qt widget after deleteLater)."""
         tables = []
         if hasattr(self, "editing_table"):
             tables.append(self.editing_table)
+        if hasattr(self, "search_table"):
+            tables.append(self.search_table)
         tables.extend(getattr(self, "_dup_group_tables", []))
         live = []
         for t in tables:
@@ -1811,6 +1928,20 @@ class MainWindow(QMainWindow):
         from serato_automation import cache as _cache
         return _cache.load_library_cache(folder)
 
+    def _enable_search_tab(self, enabled: bool):
+        """Enable / disable the Library Search tab based on whether a library
+        is loaded. Finds the tab dynamically by its widget marker so the
+        implementation doesn't depend on tab indices (which shift if the tab
+        order ever changes)."""
+        try:
+            for i in range(self.tabs.count()):
+                w = self.tabs.widget(i)
+                if getattr(w, "_is_search_tab", False):
+                    self.tabs.setTabEnabled(i, enabled)
+                    break
+        except Exception:
+            pass
+
     def _load_or_scan_library(self, folder: str):
         cached = self._load_library_cache(folder)
         if cached is not None:
@@ -1825,6 +1956,8 @@ class MainWindow(QMainWindow):
             self.btn_match.setEnabled(True)
             self._update_scan_button_text()
             self._check_serato()
+            # Library loaded -> enable the Library Search tab.
+            self._enable_search_tab(True)
             self.statusBar().showMessage(tr("status_library_cache", count=len(cached)))
             return
         self._scan_library()
@@ -1910,6 +2043,8 @@ class MainWindow(QMainWindow):
         self.match_progress.setVisible(False)
         self._update_scan_button_text()
         self._check_serato()
+        # Library loaded -> enable the Library Search tab.
+        self._enable_search_tab(True)
         self._save_library_cache(tracks, folder)
         self._library_cache_loaded = True
 
@@ -2625,6 +2760,141 @@ class MainWindow(QMainWindow):
                         self._btn_edit_copy, self._btn_update_serato):
                 btn.setEnabled(len(entries) > 0)
 
+    # ------------------------------------------------------------------
+    # Library Search tab — search the whole library by title / artist and
+    # show the matches in a flat editing table with the SAME editing
+    # capabilities (auto-save, Hide, Delete, Player, sort, drag-reorder).
+    # ------------------------------------------------------------------
+
+    def _player_play_search_row(self, row: int):
+        """Play audio for the given SEARCH-table row (uses self._search_row_tracks
+        so the player stays in sync with the search results)."""
+        self._player_play_editing_tracks(row, getattr(self, "_search_row_tracks", []))
+
+    def _capture_search_entries(self):
+        """Read the current cell values (including unsaved edits) from the
+        search_table into entry dicts (mirrors _capture_editing_entries but
+        uses self._search_row_tracks + self.search_table)."""
+        table = self.search_table
+        rt = getattr(self, "_search_row_tracks", [])
+        entries = []
+        for row in range(table.rowCount()):
+            def _txt(col, r=row):
+                it = table.item(r, col)
+                return it.text() if it is not None else ""
+            track = rt[row] if row < len(rt) else None
+            entries.append({
+                "track": track,
+                "title": _txt(E_COL_TITLE), "artist": _txt(E_COL_ARTIST),
+                "album": _txt(E_COL_ALBUM), "genre": _txt(E_COL_GENRE),
+            })
+        return entries
+
+    def _run_library_search(self):
+        """Search the library for tracks whose title OR artist contains ANY of
+        the typed words (case-insensitive substring match). Results are shown in
+        the search_table with full editing capabilities (same as Advanced
+        Duplicates: auto-save on Enter, Hide, Delete, Player, column sort,
+        column drag-reorder, shared column layout)."""
+        if not hasattr(self, "search_input") or not hasattr(self, "search_table"):
+            return
+        query = self.search_input.text().strip()
+        if not getattr(self, "library_tracks", None):
+            self.search_status.setText(tr("search_no_library"))
+            self.search_status.setStyleSheet("color: #c0392b; font-weight: bold;")
+            # Clear any previous results so the table doesn't show stale rows
+            # from before the library was unloaded.
+            self._search_row_tracks = []
+            self.search_table._row_tracks_list = []
+            self._populate_editing_entries(
+                [], table=self.search_table,
+                play_handler=self._player_play_search_row, set_global=False)
+            return
+        if len(query) < 2:
+            self.search_status.setText(tr("search_too_short"))
+            self.search_status.setStyleSheet("color: #c0392b; font-weight: bold;")
+            return
+
+        words = [w.lower() for w in query.split() if len(w) >= 2]
+        if not words:
+            self.search_status.setText(tr("search_too_short"))
+            self.search_status.setStyleSheet("color: #c0392b; font-weight: bold;")
+            return
+
+        # A track matches if ANY typed word is found in its title OR artist
+        # (case-insensitive substring match). The work is O(n*words) on the
+        # library — fast enough that we don't need a worker thread (the same
+        # pattern as _find_duplicates / _clean_library's in-memory filter).
+        matches = []
+        for t in self.library_tracks:
+            title = (t.title or "").lower()
+            artist = (t.artist or "").lower()
+            if any(w in title or w in artist for w in words):
+                matches.append(t)
+
+        # Flush any pending debounced auto-save BEFORE rebuilding the table —
+        # otherwise the dirty-set row references would point at items that are
+        # about to be destroyed (same guard as _populate_editing_table).
+        self._auto_save_flush_now()
+
+        # Stop the player if it's currently playing a row in the search table
+        # (the rebuild destroys every cell widget — same guard as
+        # _populate_editing_entries' _player_stop_current for the editing tab).
+        if getattr(self, "_player_current_source", None) == "editing":
+            try:
+                pw = getattr(self, "_player_active_widget", None)
+                if pw is not None and hasattr(self, "search_table") \
+                        and pw.parentWidget() is not None \
+                        and self._widget_lives_in_table(pw, self.search_table):
+                    self._player_stop_current()
+            except Exception:
+                pass
+
+        # Keep the search_table's track list in sync with what we're about to
+        # populate (used by _on_editing_cell_changed / _hide_editing_row /
+        # _sort_editing_table to resolve a row → track).
+        self._search_row_tracks = matches
+        self.search_table._row_tracks_list = matches
+        # Mark the editing mode so a subsequent Delete on a search row knows to
+        # refresh the search_table (and not the flat editing_table).
+        self._editing_mode = "search"
+        # Warm the hotcue cache so the Hotcue column populates instantly.
+        for t in matches:
+            self._hotcue_count(t.filepath or "")
+
+        entries = [{"track": t, "title": t.title or "", "artist": t.artist or "",
+                    "album": t.album or "", "genre": t.genre or ""} for t in matches]
+        self._populate_editing_entries(
+            entries, table=self.search_table,
+            play_handler=self._player_play_search_row, set_global=False)
+
+        if matches:
+            self.search_status.setText(tr("search_status", count=len(matches)))
+            self.search_status.setStyleSheet("color: #1e8449; font-weight: bold;")
+        else:
+            self.search_status.setText(tr("search_no_results"))
+            self.search_status.setStyleSheet("color: #c0392b; font-weight: bold;")
+
+        # Auto-switch to the search tab so the user sees the results.
+        for i in range(self.tabs.count()):
+            if self.tabs.tabText(i) == tr("tab_search"):
+                self.tabs.setCurrentIndex(i)
+                break
+
+    @staticmethod
+    def _widget_lives_in_table(widget, table) -> bool:
+        """True if *widget* is currently a child of *table* (used by the search
+        flow to decide whether to stop the player before rebuilding)."""
+        try:
+            parent = widget.parentWidget()
+            while parent is not None:
+                if parent is table:
+                    return True
+                parent = parent.parentWidget()
+            return False
+        except Exception:
+            return False
+
     def _populate_editing_entries(self, entries, table=None, play_handler=None,
                                   set_global=True):
         # Suppress auto-save during programmatic population.
@@ -2860,6 +3130,8 @@ class MainWindow(QMainWindow):
 
         # Rebuild the table rows in sorted order.
         # For the flat editing table, use _capture_editing_entries + repopulate.
+        # For the search_table, use _capture_search_entries + repopulate (same
+        # idea, but on a different table + track list).
         # For accordion tables, reorder rows in-place (swap cell contents).
         if table is self.editing_table:
             entries = self._capture_editing_entries()
@@ -2868,6 +3140,16 @@ class MainWindow(QMainWindow):
             # key + a permuted re-index that did NOT sort the table.)
             ordered = [entries[r] for r in rows] if len(entries) == len(rows) else entries
             self._populate_editing_entries(ordered)
+        elif table is getattr(self, "search_table", None):
+            entries = self._capture_search_entries()
+            ordered = [entries[r] for r in rows] if len(entries) == len(rows) else entries
+            # Re-sync the search_table's track list to the sorted order so the
+            # player / auto-save / Hide still resolve the right row.
+            self._search_row_tracks = [e["track"] for e in ordered]
+            self.search_table._row_tracks_list = self._search_row_tracks
+            self._populate_editing_entries(
+                ordered, table=self.search_table,
+                play_handler=self._player_play_search_row, set_global=False)
         else:
             # Accordion table: reorder g["tracks"] to match the sorted visual
             # order, then REBUILD the table so every Hide/Delete/Player button
@@ -3041,6 +3323,27 @@ class MainWindow(QMainWindow):
                 for btn in (self._btn_edit_save_all, self._btn_edit_replace,
                             self._btn_edit_copy, self._btn_update_serato):
                     btn.setEnabled(False)
+        elif table is getattr(self, "search_table", None):
+            # Library Search table: same idea as the flat editing table —
+            # remove the row visually + pop the track from the search list.
+            table.removeRow(row)
+            rt = getattr(self, "_search_row_tracks", [])
+            if row < len(rt):
+                rt.pop(row)
+                self._search_row_tracks = rt
+                # Keep the table-side _row_tracks_list in sync so a column sort
+                # sees the right tracks.
+                try:
+                    table._row_tracks_list = self._search_row_tracks
+                except Exception:
+                    pass
+            if not rt:
+                # Last row hidden -> show the empty-result status.
+                self.search_status.setText(tr("search_no_results"))
+                self.search_status.setStyleSheet("color: #c0392b; font-weight: bold;")
+            else:
+                self.search_status.setText(tr("search_status", count=len(rt)))
+                self.search_status.setStyleSheet("color: #1e8449; font-weight: bold;")
         elif hasattr(table, "_dup_group_data"):
             g = table._dup_group_data
             # Remove the hidden track from the group's data.
@@ -3154,6 +3457,11 @@ class MainWindow(QMainWindow):
         track = None
         if table is self.editing_table:
             rt = getattr(self, "_row_tracks", [])
+            if row < len(rt):
+                track = rt[row]
+        elif table is getattr(self, "search_table", None):
+            # Library Search table: resolve via self._search_row_tracks.
+            rt = getattr(self, "_search_row_tracks", [])
             if row < len(rt):
                 track = rt[row]
         elif hasattr(table, "_dup_group_data"):
@@ -3364,6 +3672,28 @@ class MainWindow(QMainWindow):
             src = table if (table is not None and hasattr(table, "_dup_content")) else None
             gen = getattr(self, "_dup_adv_generation", 0)
             QTimer.singleShot(0, lambda: self._rebuild_dup_group_after_delete_guarded(src, track, gen))
+        elif mode == "search":
+            # Library Search: drop the deleted track from the search results
+            # and re-populate the search_table (without re-running the search
+            # — the user's query is preserved). The in-memory library has
+            # already been pruned of the track above.
+            rt = getattr(self, "_search_row_tracks", [])
+            rt = [t for t in rt if t is not track]
+            self._search_row_tracks = rt
+            if hasattr(self, "search_table"):
+                self.search_table._row_tracks_list = rt
+                entries = [e for e in self._capture_search_entries()
+                           if e["track"] is not track]
+                self._populate_editing_entries(
+                    entries, table=self.search_table,
+                    play_handler=self._player_play_search_row, set_global=False)
+            if hasattr(self, "search_status"):
+                if not rt:
+                    self.search_status.setText(tr("search_no_results"))
+                    self.search_status.setStyleSheet("color: #c0392b; font-weight: bold;")
+                else:
+                    self.search_status.setText(tr("search_status", count=len(rt)))
+                    self.search_status.setStyleSheet("color: #1e8449; font-weight: bold;")
         else:
             entries = [e for e in self._capture_editing_entries()
                        if e["track"] is not track]
