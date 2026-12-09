@@ -759,7 +759,10 @@ _spotify_ac_token_expires: float = 0.0
 # URIs), otherwise Spotify rejects the authorize request.
 _SPOTIFY_AC_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 _SPOTIFY_AC_PORT = 8888
-_SPOTIFY_AC_SCOPES = "playlist-read-private playlist-read-public"
+# NOTE: 'playlist-read-public' is NOT a valid Spotify scope — it was causing
+# 'invalid_scope' errors. Public playlists are accessible with ANY valid token
+# (no scope needed). 'playlist-read-private' covers the user's private playlists.
+_SPOTIFY_AC_SCOPES = "playlist-read-private"
 _SPOTIFY_AC_WAIT_TIMEOUT = 120  # seconds to wait for the user's login
 
 
@@ -826,14 +829,34 @@ def _spotify_auth_code_login(client_id: str, client_secret: str) -> Optional[str
             if code:
                 body = (
                     b"<html><body style='font-family:sans-serif;text-align:center;padding:40px'>"
-                    b"<h2>Spotify login successful</h2>"
+                    b"<h2 style='color:#1db954'>Spotify login successful</h2>"
                     b"<p>You can close this tab and return to Serato Playlist Automation.</p>"
                     b"</body></html>"
                 )
             else:
+                # Build a detailed error message explaining common failure causes.
+                err_detail = ""
+                if err == "invalid_scope":
+                    err_detail = (
+                        b"<p><b>Invalid scope.</b> The app requested permissions Spotify "
+                        b"does not recognise. Please update the app and try again.</p>"
+                    )
+                else:
+                    err_detail = (
+                        b"<p>Error: <code>" + (err or "unknown").encode() + b"</code></p>"
+                    )
                 body = (
                     b"<html><body style='font-family:sans-serif;text-align:center;padding:40px'>"
-                    b"<h2>Spotify login failed</h2>"
+                    b"<h2 style='color:#e74c3c'>Spotify login failed</h2>"
+                    + err_detail +
+                    b"<hr style='margin:20px auto;width:300px;border:none;border-top:1px solid #ccc'>"
+                    b"<p style='color:#7f8c8d;font-size:14px'>"
+                    b"<b>Possible causes:</b><br>"
+                    b"&bull; You need a <b>Spotify Premium</b> account to use the Web API<br>"
+                    b"&bull; The redirect URI is not configured correctly in the Spotify Developer dashboard<br>"
+                    b"&bull; You denied permission to the app<br>"
+                    b"&bull; Your Spotify Developer app is not in Development Mode"
+                    b"</p>"
                     b"<p>Please close this tab and try again from the app.</p>"
                     b"</body></html>"
                 )
@@ -960,144 +983,109 @@ def _spotify_get_total_tracks(token: str, playlist_id: str) -> Optional[int]:
 def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
     """Extract track names from a Spotify playlist.
 
-    Strategy (in priority order):
-      0. Client Credentials OAuth (when the user has configured
-         spotify_client_id + spotify_client_secret). This is the ONLY
-         reliable way to get >100 tracks — the anonymous embed token used
-         below is rate-limited to death by Spotify (429 with 17h+ Retry-After).
-         The CC token has its own generous rate limit and is the STANDARD way
-         to access public Spotify data server-side.
-         CAVEAT: if the user's Spotify Developer app is in Development Mode
-         (the default — requires a quota-extension review to leave), the CC
-         token gets HTTP 403 on other users' playlists. In that case, fall
-         through to path 0b.
-      0b. Authorization Code OAuth (interactive: user logs into Spotify in
-         their browser). The resulting USER-SCOPED token CAN access any
-         public playlist, bypassing the Development Mode 403. Triggers
-         automatically when the CC path returns no titles, or manually via
-         the "Login to Spotify" button in Settings.
-      1. Fetch the embed page (open.spotify.com/embed/playlist/{id}) via
-         urllib — Spotify server-renders the first ~100 tracks in
-         __NEXT_DATA__, PLUS an anonymous accessToken the embed player uses.
-      2. Extract the accessToken + playlist ID from __NEXT_DATA__.
-      3. Use the accessToken with the public Spotify Web API
-         (GET /v1/playlists/{id}/tracks?offset=N&limit=100) to paginate
-         EVERY track — handles playlists of any size. The token is anonymous
-         (read-only public data) and refreshed on every embed fetch.
-      4. If the Web API path fails (token expired, rate-limited, network),
-         fall back to the 100-track embed trackList. If that also failed,
-         fall back to Playwright (scroll the embed) as a last resort.
+    Strategy:
+      1. Fetch the embed page (urllib) — gets the first ~100 tracks.
+      2. If fewer than 100 tracks → we have them all → return immediately.
+         NO login, NO browser, NO OAuth — the user is never bothered.
+      3. If exactly 100 tracks (the embed cap) → there MIGHT be more:
+         a. Try Client Credentials token (if configured) → paginate all.
+         b. If CC fails (403 — Development Mode) → try Authorization Code
+            login (opens browser ONCE, cached 1h) → paginate all.
+         c. If all fail → return the 100 embed tracks.
     """
-    # Tracks returned by the CC path (or None if it didn't run / failed).
-    # Used by the Authorization Code fallback below to know whether to trigger.
-    api_titles: Optional[List[str]] = None
-    # --- PRIMARY path: Client Credentials (when user configured creds) ---
     logger.info("SPOTIFY IMPORT START: url=%s", url[:80])
-    logger.info("SPOTIFY: config passed=%s", bool(config))
-    if config:
-        cid = config.get("spotify_client_id", "").strip()
-        csec = config.get("spotify_client_secret", "").strip()
-        logger.info("SPOTIFY: client_id set=%s, client_secret set=%s", bool(cid), bool(csec))
-        if cid and csec:
-            cc_token = _spotify_client_credentials_token(cid, csec)
-            logger.info("SPOTIFY: CC token obtained=%s", bool(cc_token))
-            if cc_token:
-                pid_match = re.search(r'playlist/([A-Za-z0-9]+)', url)
-                if pid_match:
-                    pid = pid_match.group(1)
-                    logger.info("SPOTIFY: calling Web API with CC token, playlist_id=%s", pid)
-                    try:
-                        api_titles = _spotify_webapi_all_tracks(cc_token, pid)
-                        logger.info("SPOTIFY: Web API returned %d tracks", len(api_titles) if api_titles else 0)
-                        if api_titles:
-                            logger.info("SPOTIFY IMPORT DONE: %d tracks via Client Credentials", len(api_titles))
-                            return api_titles
-                        else:
-                            logger.warning("SPOTIFY: Web API returned empty -- falling back to embed")
-                    except Exception as e:
-                        logger.warning("SPOTIFY CC Web API FAILED: %s -- falling back to embed", e, exc_info=True)
-                        api_titles = None
-                else:
-                    logger.warning("SPOTIFY: could not extract playlist_id from URL")
-            else:
-                logger.warning("SPOTIFY: CC token not obtained -- check client_id/secret")
-        else:
-            logger.info("SPOTIFY: no Client Credentials configured -- using anonymous/embed path (max 100 tracks)")
-    else:
-        logger.warning("SPOTIFY: no config passed to _import_spotify -- cannot use Client Credentials")
+    pid_match = re.search(r'playlist/([A-Za-z0-9]+)', url)
+    playlist_id = pid_match.group(1) if pid_match else None
+    if not playlist_id:
+        raise ValueError("URL Spotify non contiene un ID playlist.")
 
-    # --- Authorization Code fallback: if CC path failed (Development Mode 403)
-    # or returned nothing, try the interactive user-login flow. The resulting
-    # USER-SCOPED token CAN access any public playlist, bypassing the
-    # Development Mode 403 that blocks the CC token. Reuses the cached token
-    # if the user already logged in this session (no re-prompt).
-    if config and not api_titles:
-        cid = config.get("spotify_client_id", "").strip()
-        csec = config.get("spotify_client_secret", "").strip()
-        if cid and csec:
-            logger.info("SPOTIFY: CC path produced no titles -- trying Authorization Code login")
-            ac_token = _spotify_auth_code_token(cid, csec)  # cached or triggers login
-            if ac_token:
-                pid_match = re.search(r'playlist/([A-Za-z0-9]+)', url)
-                if pid_match:
-                    try:
-                        api_titles = _spotify_webapi_all_tracks(ac_token, pid_match.group(1))
-                        if api_titles:
-                            logger.info(
-                                "SPOTIFY IMPORT DONE: %d tracks via Authorization Code",
-                                len(api_titles),
-                            )
-                            return api_titles
-                        else:
-                            logger.warning("SPOTIFY Auth Code: Web API returned empty -- falling back to embed")
-                    except Exception as e:
-                        logger.warning("SPOTIFY Auth Code Web API failed: %s", e)
-                        api_titles = None
-                else:
-                    logger.warning("SPOTIFY Auth Code: could not extract playlist_id from URL")
-            else:
-                logger.info("SPOTIFY Auth Code: no token obtained (user did not log in) -- falling back to embed")
-
-    logger.info("SPOTIFY: falling back to embed/anonymous path")
+    # --- Step 1: fetch the embed (fast, anonymous, max 100 tracks) ---
     embed_url = url.replace('open.spotify.com/', 'open.spotify.com/embed/')
     embed_url = embed_url.split('?')[0]
     logger.info("SPOTIFY: embed URL: %s", embed_url)
-
     embed_titles: List[str] = []
     access_token: Optional[str] = None
     try:
         html = _fetch_url(embed_url)
         embed_titles, _total, access_token = _parse_spotify_embed(html)
-        logger.info("SPOTIFY: embed parsed: %d titles, token=%s", len(embed_titles), bool(access_token))
+        logger.info("SPOTIFY: embed parsed: %d titles", len(embed_titles))
     except Exception as e:
         logger.warning("SPOTIFY: embed fetch failed: %s", e)
 
-    # Extract the playlist ID from the original URL.
-    pid_match = re.search(r'playlist/([A-Za-z0-9]+)', url)
-    playlist_id = pid_match.group(1) if pid_match else None
+    # --- Step 2: if < 100 tracks, we have them all — return immediately ---
+    if embed_titles and len(embed_titles) < 100:
+        logger.info("SPOTIFY IMPORT DONE: %d tracks via embed (< 100, no login needed)", len(embed_titles))
+        return embed_titles
 
-    # --- Web API path (handles >100 tracks) ---
-    if access_token and playlist_id:
+    # --- Step 3: exactly 100 (or embed failed) → try to get more ---
+    if not embed_titles and not access_token:
+        # Embed completely failed — last resort Playwright
+        logger.warning("SPOTIFY: embed returned nothing — trying Playwright")
         try:
-            api_titles = _spotify_webapi_all_tracks(access_token, playlist_id)
-            if api_titles:
-                logger.info("Spotify Web API: got %d tracks", len(api_titles))
-                return api_titles
+            pw_tracks = _import_spotify_playwright(url)
+            if pw_tracks:
+                return pw_tracks
         except Exception as e:
-            logger.warning("Spotify Web API path failed: %s — falling back", e)
+            logger.warning("SPOTIFY: Playwright fallback failed: %s", e)
+        raise ValueError(
+            "Errore nell'importazione da Spotify.\n\n"
+            "Possibili cause:\n"
+            "- Playlist privata (deve essere pubblica)\n"
+            "- URL non valido\n"
+            "- Problema di connessione o firewall"
+        )
 
-    # --- Fallback: the embed trackList (first ~100) ---
+    logger.info("SPOTIFY: got %d tracks from embed — checking if there are more", len(embed_titles))
+
+    # --- Step 3a: try Client Credentials (if configured) ---
+    if config:
+        cid = config.get("spotify_client_id", "").strip()
+        csec = config.get("spotify_client_secret", "").strip()
+        if cid and csec:
+            cc_token = _spotify_client_credentials_token(cid, csec)
+            if cc_token:
+                logger.info("SPOTIFY: trying Web API with CC token")
+                try:
+                    api_titles = _spotify_webapi_all_tracks(cc_token, playlist_id)
+                    if api_titles and len(api_titles) > len(embed_titles):
+                        logger.info("SPOTIFY IMPORT DONE: %d tracks via Client Credentials", len(api_titles))
+                        return api_titles
+                    if api_titles:
+                        logger.info("SPOTIFY: CC got %d tracks (same as embed) — no improvement", len(api_titles))
+                except Exception as e:
+                    logger.warning("SPOTIFY CC Web API FAILED: %s", e)
+
+    # --- Step 3b: CC failed (403 Development Mode) → try Authorization Code ---
+    if config:
+        cid = config.get("spotify_client_id", "").strip()
+        csec = config.get("spotify_client_secret", "").strip()
+        if cid and csec:
+            logger.info("SPOTIFY: trying Authorization Code login (browser will open)")
+            ac_token = _spotify_auth_code_token(cid, csec)
+            if ac_token:
+                logger.info("SPOTIFY: Auth Code token obtained — calling Web API")
+                try:
+                    api_titles = _spotify_webapi_all_tracks(ac_token, playlist_id)
+                    if api_titles:
+                        logger.info("SPOTIFY IMPORT DONE: %d tracks via Authorization Code", len(api_titles))
+                        return api_titles
+                except Exception as e:
+                    logger.warning("SPOTIFY Auth Code Web API failed: %s", e)
+            else:
+                logger.info("SPOTIFY: Auth Code login not completed — using embed tracks")
+
+    # --- Step 3c: all API paths failed → return what we have from embed ---
     if embed_titles:
         logger.info("SPOTIFY IMPORT DONE: %d tracks via embed (LIMITED TO 100)", len(embed_titles))
         return embed_titles
 
-    # --- Last resort: Playwright scroll (may get <100 due to virtualization) ---
+    # --- Last resort: Playwright ---
     try:
         pw_tracks = _import_spotify_playwright(url)
         if pw_tracks:
             return pw_tracks
-    except Exception as e:
-        logger.warning("Spotify Playwright fallback failed: %s", e)
+    except Exception:
+        pass
 
     raise ValueError(
         "Errore nell'importazione da Spotify.\n\n"
