@@ -743,35 +743,52 @@ def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
          fall back to Playwright (scroll the embed) as a last resort.
     """
     # --- PRIMARY path: Client Credentials (when user configured creds) ---
-    # This is the ONLY reliable way to get >100 tracks — the anonymous embed
-    # token is rate-limited to death by Spotify.
+    logger.info("SPOTIFY IMPORT START: url=%s", url[:80])
+    logger.info("SPOTIFY: config passed=%s", bool(config))
     if config:
         cid = config.get("spotify_client_id", "").strip()
         csec = config.get("spotify_client_secret", "").strip()
+        logger.info("SPOTIFY: client_id set=%s, client_secret set=%s", bool(cid), bool(csec))
         if cid and csec:
             cc_token = _spotify_client_credentials_token(cid, csec)
+            logger.info("SPOTIFY: CC token obtained=%s", bool(cc_token))
             if cc_token:
                 pid_match = re.search(r'playlist/([A-Za-z0-9]+)', url)
                 if pid_match:
+                    pid = pid_match.group(1)
+                    logger.info("SPOTIFY: calling Web API with CC token, playlist_id=%s", pid)
                     try:
-                        api_titles = _spotify_webapi_all_tracks(cc_token, pid_match.group(1))
+                        api_titles = _spotify_webapi_all_tracks(cc_token, pid)
+                        logger.info("SPOTIFY: Web API returned %d tracks", len(api_titles) if api_titles else 0)
                         if api_titles:
-                            logger.info("Spotify Client Credentials: got %d tracks", len(api_titles))
+                            logger.info("SPOTIFY IMPORT DONE: %d tracks via Client Credentials", len(api_titles))
                             return api_titles
+                        else:
+                            logger.warning("SPOTIFY: Web API returned empty -- falling back to embed")
                     except Exception as e:
-                        logger.warning("Spotify CC Web API failed: %s — falling back", e)
+                        logger.warning("SPOTIFY CC Web API FAILED: %s -- falling back to embed", e, exc_info=True)
+                else:
+                    logger.warning("SPOTIFY: could not extract playlist_id from URL")
+            else:
+                logger.warning("SPOTIFY: CC token not obtained -- check client_id/secret")
+        else:
+            logger.info("SPOTIFY: no Client Credentials configured -- using anonymous/embed path (max 100 tracks)")
+    else:
+        logger.warning("SPOTIFY: no config passed to _import_spotify -- cannot use Client Credentials")
 
+    logger.info("SPOTIFY: falling back to embed/anonymous path")
     embed_url = url.replace('open.spotify.com/', 'open.spotify.com/embed/')
     embed_url = embed_url.split('?')[0]
-    logger.info("Spotify embed URL: %s", embed_url)
+    logger.info("SPOTIFY: embed URL: %s", embed_url)
 
     embed_titles: List[str] = []
     access_token: Optional[str] = None
     try:
         html = _fetch_url(embed_url)
         embed_titles, _total, access_token = _parse_spotify_embed(html)
+        logger.info("SPOTIFY: embed parsed: %d titles, token=%s", len(embed_titles), bool(access_token))
     except Exception as e:
-        logger.warning("Spotify embed fetch failed: %s", e)
+        logger.warning("SPOTIFY: embed fetch failed: %s", e)
 
     # Extract the playlist ID from the original URL.
     pid_match = re.search(r'playlist/([A-Za-z0-9]+)', url)
@@ -789,7 +806,7 @@ def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
 
     # --- Fallback: the embed trackList (first ~100) ---
     if embed_titles:
-        logger.info("Spotify: using embed trackList (%d tracks)", len(embed_titles))
+        logger.info("SPOTIFY IMPORT DONE: %d tracks via embed (LIMITED TO 100)", len(embed_titles))
         return embed_titles
 
     # --- Last resort: Playwright scroll (may get <100 due to virtualization) ---
@@ -853,10 +870,13 @@ def _spotify_webapi_all_tracks(access_token: str, playlist_id: str) -> List[str]
             return None
 
     # First page — if this is rate-limited (429 with long wait), bail.
+    logger.info("SPOTIFY API: fetching first page (offset=0)")
     data = _fetch(api_base + "&offset=0")
     if data is None:
+        logger.warning("SPOTIFY API: first page failed (429 or error) — returning []")
         return []  # caller falls back to embed trackList
     total = data.get("total", 0)
+    logger.info("SPOTIFY API: first page OK — total=%d, items=%d", total, len(data.get("items", [])))
     for item in data.get("items", []):
         t = item.get("track") or {}
         name = t.get("name", "")
@@ -871,6 +891,7 @@ def _spotify_webapi_all_tracks(access_token: str, playlist_id: str) -> List[str]
     offset = 100
     while offset < (total or 0):
         _time.sleep(0.5)
+        logger.info("SPOTIFY API: fetching page offset=%d (want up to %d)", offset, total)
         data = _fetch(api_base + f"&offset={offset}")
         if data is None:
             logger.warning("Spotify Web API: returning partial %d/%d tracks (rate-limited)",
@@ -887,6 +908,7 @@ def _spotify_webapi_all_tracks(access_token: str, playlist_id: str) -> List[str]
                 all_titles.append(f"{artists} - {name}" if artists else name)
         offset += 100
 
+    logger.info("SPOTIFY API: pagination complete — %d/%d tracks", len(all_titles), total)
     return all_titles
 
 
