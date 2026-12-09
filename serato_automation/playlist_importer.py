@@ -1064,6 +1064,42 @@ def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
             ac_token = _spotify_auth_code_token(cid, csec)
             if ac_token:
                 logger.info("SPOTIFY: Auth Code token obtained — calling Web API")
+                # DIAGNOSTIC: verify the token works by calling /v1/me (user profile).
+                # This tells us if the 403 is a token issue or a playlist-access issue.
+                try:
+                    me_req = urllib.request.Request(
+                        "https://api.spotify.com/v1/me",
+                        headers={"Authorization": f"Bearer {ac_token}"},
+                    )
+                    me_resp = urllib.request.urlopen(me_req, timeout=15)
+                    me_data = json.loads(me_resp.read().decode())
+                    logger.info("SPOTIFY DIAG: /v1/me OK — user=%s, product=%s",
+                                me_data.get("display_name", "?"), me_data.get("product", "?"))
+                except urllib.error.HTTPError as me_err:
+                    logger.warning("SPOTIFY DIAG: /v1/me failed: HTTP %d — token may be invalid",
+                                   me_err.code)
+                except Exception as me_e:
+                    logger.warning("SPOTIFY DIAG: /v1/me error: %s", me_e)
+
+                # DIAGNOSTIC: try the playlist metadata endpoint (without /tracks)
+                # to see if the playlist itself is accessible.
+                try:
+                    pl_req = urllib.request.Request(
+                        f"https://api.spotify.com/v1/playlists/{playlist_id}?fields=name,owner(id),public,tracks(total)",
+                        headers={"Authorization": f"Bearer {ac_token}"},
+                    )
+                    pl_resp = urllib.request.urlopen(pl_req, timeout=15)
+                    pl_data = json.loads(pl_resp.read().decode())
+                    logger.info("SPOTIFY DIAG: playlist metadata OK — name=%r, owner=%s, public=%s, total=%s",
+                                pl_data.get("name"), pl_data.get("owner", {}).get("id"),
+                                pl_data.get("public"), pl_data.get("tracks", {}).get("total"))
+                except urllib.error.HTTPError as pl_err:
+                    logger.warning("SPOTIFY DIAG: playlist metadata failed: HTTP %d — "
+                                   "playlist NOT accessible (Development Mode blocks other "
+                                   "users' playlists)", pl_err.code)
+                except Exception as pl_e:
+                    logger.warning("SPOTIFY DIAG: playlist metadata error: %s", pl_e)
+
                 try:
                     api_titles = _spotify_webapi_all_tracks(ac_token, playlist_id)
                     if api_titles:
@@ -1071,6 +1107,15 @@ def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
                         return api_titles
                 except Exception as e:
                     logger.warning("SPOTIFY Auth Code Web API failed: %s", e)
+                    # If BOTH CC and Auth Code got 403, the playlist is not
+                    # accessible in Development Mode. Log a clear explanation.
+                    logger.error(
+                        "SPOTIFY: Both CC and Auth Code tokens got 403. The playlist "
+                        "belongs to another user and your Spotify Developer app is in "
+                        "Development Mode. Submit a Quota Extension request at "
+                        "https://developer.spotify.com/dashboard to access all public "
+                        "playlists, OR import a playlist you OWN."
+                    )
             else:
                 logger.info("SPOTIFY: Auth Code login not completed — using embed tracks")
 
