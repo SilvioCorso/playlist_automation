@@ -798,7 +798,7 @@ class SettingsDialog(QDialog):
 
         lay.addWidget(grp)
 
-        # Help + Test buttons
+        # Help + Test + Login buttons
         btn_row = QHBoxLayout()
         btn_help = QPushButton(tr("spotify_api_help_btn"))
         set_button_alt(btn_help, "spotify_api_help_tt")
@@ -810,8 +810,32 @@ class SettingsDialog(QDialog):
         self.btn_test_spotify.setObjectName("primaryBtn")
         self.btn_test_spotify.clicked.connect(self._test_spotify_connection)
         btn_row.addWidget(self.btn_test_spotify)
+
+        # "Login to Spotify" — runs the Authorization Code flow. The resulting
+        # USER-SCOPED token bypasses the Development Mode 403 that blocks the
+        # Client Credentials token from accessing other users' playlists.
+        self.btn_login_spotify = QPushButton(tr("spotify_login_btn"))
+        set_button_alt(self.btn_login_spotify, "spotify_login_tt")
+        self.btn_login_spotify.clicked.connect(self._login_to_spotify)
+        btn_row.addWidget(self.btn_login_spotify)
         btn_row.addStretch()
         lay.addLayout(btn_row)
+
+        # Redirect URI notice — required for the Authorization Code flow.
+        notice = QLabel(tr("spotify_login_redirect_notice"))
+        notice.setWordWrap(True)
+        notice.setTextFormat(Qt.TextFormat.RichText)
+        notice.setStyleSheet(
+            "background: #fff4e5; border: 1px solid #f5b041; border-radius: 5px; "
+            "padding: 8px; font-size: 10px; color: #7e5100;"
+        )
+        lay.addWidget(notice)
+
+        # Status label for the login flow (updated by the worker callbacks).
+        self.spotify_login_status = QLabel("")
+        self.spotify_login_status.setWordWrap(True)
+        self.spotify_login_status.setStyleSheet("color: #7f8c8d; font-size: 10px;")
+        lay.addWidget(self.spotify_login_status)
 
         lay.addStretch()
         return w
@@ -848,6 +872,48 @@ class SettingsDialog(QDialog):
             )
         finally:
             self.btn_test_spotify.setEnabled(True)
+
+    def _login_to_spotify(self):
+        # Runs the Authorization Code flow on a worker thread (the login
+        # blocks for up to 120s waiting for the user's browser callback —
+        # running it off the GUI thread keeps the dialog responsive).
+        cid = self.spotify_client_id_edit.text().strip()
+        csec = self.spotify_client_secret_edit.text().strip()
+        if not cid or not csec:
+            QMessageBox.warning(self, tr("title_attention"), tr("spotify_api_test_no_creds"))
+            return
+        self.btn_login_spotify.setEnabled(False)
+        self.btn_test_spotify.setEnabled(False)
+        self.spotify_login_status.setText(tr("spotify_login_waiting"))
+        self.spotify_login_status.setStyleSheet("color: #4927af; font-size: 10px;")
+        # Hold the worker as an instance attribute so Qt doesn't GC it while
+        # running (Qt signals won't fire if the QThread is collected).
+        self._spotify_login_worker = SpotifyLoginWorker(cid, csec)
+        self._spotify_login_worker.finished.connect(self._on_spotify_login_done)
+        self._spotify_login_worker.error.connect(self._on_spotify_login_error)
+        self._spotify_login_worker.start()
+
+    def _on_spotify_login_done(self, token):
+        self.btn_login_spotify.setEnabled(True)
+        self.btn_test_spotify.setEnabled(True)
+        if token:
+            self.spotify_login_status.setText("")
+            QMessageBox.information(self, tr("title_attention"), tr("spotify_login_success"))
+        else:
+            self.spotify_login_status.setText("")
+            QMessageBox.critical(
+                self, tr("title_attention"),
+                tr("spotify_login_failed", error="No token returned (timed out or denied)"),
+            )
+
+    def _on_spotify_login_error(self, message):
+        self.btn_login_spotify.setEnabled(True)
+        self.btn_test_spotify.setEnabled(True)
+        self.spotify_login_status.setText("")
+        QMessageBox.critical(
+            self, tr("title_attention"),
+            tr("spotify_login_failed", error=message),
+        )
 
     # ------------------------------------------------------------------ Account
     def _build_tab_account(self) -> QWidget:

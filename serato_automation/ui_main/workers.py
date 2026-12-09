@@ -134,4 +134,31 @@ class ImportWorker(WorkerThread):
             self.error.emit(str(e))
 
 
-__all__ = ['WorkerThread', 'LibraryScanWorker', 'MatchWorker', 'ImportWorker']
+class SpotifyLoginWorker(WorkerThread):
+    """Runs the Spotify Authorization Code login flow off the GUI thread.
+
+    The login flow blocks for up to 120s waiting for the user to log into
+    Spotify in their browser — running it on a QThread keeps the GUI
+    responsive (paints, close button, etc.) while the worker waits.
+
+    Emits:
+        finished: the access token (str) on success, or None on failure.
+        error:    an error message string if an exception was raised.
+    """
+
+    def __init__(self, client_id: str, client_secret: str):
+        super().__init__()
+        self._cid = client_id
+        self._csec = client_secret
+
+    def run(self):
+        try:
+            from serato_automation.playlist_importer import _spotify_auth_code_login
+            token = _spotify_auth_code_login(self._cid, self._csec)
+            self.finished.emit(token)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+__all__ = ['WorkerThread', 'LibraryScanWorker', 'MatchWorker', 'ImportWorker',
+           'SpotifyLoginWorker']

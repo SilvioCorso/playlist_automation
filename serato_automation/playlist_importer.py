@@ -710,6 +710,208 @@ def _spotify_client_credentials_token(client_id: str, client_secret: str) -> Opt
     return None
 
 
+# Cache for the Authorization Code token (valid 1 hour). Unlike the Client
+# Credentials token, this one is USER-SCOPED: it CAN access any public
+# playlist, bypassing the Development Mode 403 that blocks the CC token from
+# reading other users' playlists. Obtaining it requires the user to log into
+# Spotify in their browser (see _spotify_auth_code_login).
+_spotify_ac_token: Optional[str] = None
+_spotify_ac_token_expires: float = 0.0
+
+
+# Spotify redirect URI used by the Authorization Code flow. The user MUST add
+# this exact URI to their Spotify Developer dashboard (app settings → Redirect
+# URIs), otherwise Spotify rejects the authorize request.
+_SPOTIFY_AC_REDIRECT_URI = "http://localhost:8888/callback"
+_SPOTIFY_AC_PORT = 8888
+_SPOTIFY_AC_SCOPES = "playlist-read-private playlist-read-public"
+_SPOTIFY_AC_WAIT_TIMEOUT = 120  # seconds to wait for the user's login
+
+
+def _spotify_auth_code_login(client_id: str, client_secret: str) -> Optional[str]:
+    """Run the Spotify Authorization Code flow for a desktop app.
+
+    Returns a USER-SCOPED access token (valid 1 hour) or None on failure.
+
+    Flow:
+      1. Start a local HTTP server on port 8888 listening for the OAuth
+         callback (daemon thread).
+      2. Open the user's default browser to Spotify's authorize URL with the
+         playlist-read-private + playlist-read-public scopes.
+      3. Wait up to 120s for Spotify to redirect to /callback?code=...
+      4. Exchange the code for an access token (POST to the token endpoint
+         with Basic auth = base64(client_id:client_secret)).
+      5. Cache the token so repeated imports in the same session don't
+         re-prompt the user.
+
+    IMPORTANT: the user must add ``http://localhost:8888/callback`` as a
+    Redirect URI in their Spotify Developer dashboard, otherwise step 2
+    fails with "INVALID_REDIRECT_URI".
+
+    Unlike the Client Credentials token, this token is USER-SCOPED — it CAN
+    read any public playlist, bypassing the Development Mode 403 that blocks
+    the CC token from accessing other users' playlists.
+    """
+    import time as _time
+    import base64 as _base64
+    import webbrowser
+    import threading
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+    from urllib.parse import urlparse as _urlparse, parse_qs as _parse_qs
+
+    global _spotify_ac_token, _spotify_ac_token_expires
+
+    if not client_id or not client_secret:
+        return None
+
+    # Holder for the OAuth code returned by Spotify, signalled via the Event.
+    callback_state = {"code": None, "error": None}
+    callback_event = threading.Event()
+
+    class _OAuthHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 — name mandated by BaseHTTPRequestHandler
+            parsed = _urlparse(self.path)
+            if parsed.path != "/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = _parse_qs(parsed.query)
+            code = qs.get("code", [None])[0]
+            err = qs.get("error", [None])[0]
+            if code:
+                callback_state["code"] = code
+            if err:
+                callback_state["error"] = err
+            callback_event.set()
+            # Send a friendly HTML response so the user's browser tab shows
+            # something useful instead of a blank page.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            if code:
+                body = (
+                    b"<html><body style='font-family:sans-serif;text-align:center;padding:40px'>"
+                    b"<h2>Spotify login successful</h2>"
+                    b"<p>You can close this tab and return to Serato Playlist Automation.</p>"
+                    b"</body></html>"
+                )
+            else:
+                body = (
+                    b"<html><body style='font-family:sans-serif;text-align:center;padding:40px'>"
+                    b"<h2>Spotify login failed</h2>"
+                    b"<p>Please close this tab and try again from the app.</p>"
+                    b"</body></html>"
+                )
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # user closed the tab before we could write — that's fine
+
+        def log_message(self, fmt, *args):  # noqa: A002 — silence default logging
+            return
+
+    # Bind the local HTTP server. If port 8888 is already taken (e.g. another
+    # app, or a previous run that didn't shut down), give up gracefully.
+    try:
+        httpd = HTTPServer(("127.0.0.1", _SPOTIFY_AC_PORT), _OAuthHandler)
+    except OSError as e:
+        logger.warning("SPOTIFY Auth Code: cannot bind port %d: %s", _SPOTIFY_AC_PORT, e)
+        return None
+
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+
+    try:
+        # Build the authorize URL and open the user's browser.
+        authorize_url = (
+            "https://accounts.spotify.com/authorize"
+            f"?response_type=code&client_id={client_id}"
+            f"&redirect_uri={_SPOTIFY_AC_REDIRECT_URI}"
+            f"&scope={_SPOTIFY_AC_SCOPES}"
+        )
+        logger.info("SPOTIFY Auth Code: opening browser for user login")
+        try:
+            webbrowser.open(authorize_url, new=2)
+        except Exception as e:
+            logger.warning("SPOTIFY Auth Code: cannot open browser: %s", e)
+
+        # Block here until the callback arrives (or timeout).
+        if not callback_event.wait(timeout=_SPOTIFY_AC_WAIT_TIMEOUT):
+            logger.warning(
+                "SPOTIFY Auth Code: timed out after %ds waiting for callback",
+                _SPOTIFY_AC_WAIT_TIMEOUT,
+            )
+            return None
+
+        if callback_state.get("error"):
+            logger.warning(
+                "SPOTIFY Auth Code: Spotify returned error: %s",
+                callback_state["error"],
+            )
+            return None
+        code = callback_state.get("code")
+        if not code:
+            logger.warning("SPOTIFY Auth Code: callback returned no code")
+            return None
+
+        # Exchange the code for an access token.
+        creds = f"{client_id}:{client_secret}".encode("utf-8")
+        b64 = _base64.b64encode(creds).decode("ascii")
+        body = (
+            f"grant_type=authorization_code&code={code}"
+            f"&redirect_uri={_SPOTIFY_AC_REDIRECT_URI}"
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "https://accounts.spotify.com/api/token",
+            data=body,
+            headers={
+                "Authorization": f"Basic {b64}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            method="POST",
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=15)
+            data = json.loads(resp.read().decode())
+        except Exception as e:
+            logger.warning("SPOTIFY Auth Code: token exchange failed: %s", e)
+            return None
+
+        token = data.get("access_token")
+        expires_in = data.get("expires_in", 3600)
+        if not token:
+            err = data.get("error") or data.get("error_description") or "no access_token"
+            logger.warning("SPOTIFY Auth Code: token exchange returned no token (%s)", err)
+            return None
+
+        # Cache the token (60s safety margin handled at read time).
+        _spotify_ac_token = token
+        _spotify_ac_token_expires = _time.time() + expires_in
+        logger.info("SPOTIFY Auth Code: token obtained (expires in %ds)", expires_in)
+        return token
+    finally:
+        try:
+            httpd.shutdown()
+            httpd.server_close()
+        except Exception:
+            pass
+
+
+def _spotify_auth_code_token(client_id: str, client_secret: str) -> Optional[str]:
+    """Return a cached Authorization Code token, or trigger login if none.
+
+    Wrapper around :func:`_spotify_auth_code_login` that first checks the
+    cache. Repeated imports within the same session reuse the cached token
+    (valid 1 hour) without re-prompting the user.
+    """
+    import time as _time
+    global _spotify_ac_token, _spotify_ac_token_expires
+    if _spotify_ac_token and _time.time() < _spotify_ac_token_expires - 60:
+        logger.info("SPOTIFY Auth Code: using cached token")
+        return _spotify_ac_token
+    return _spotify_auth_code_login(client_id, client_secret)
+
+
 def _spotify_get_total_tracks(token: str, playlist_id: str) -> Optional[int]:
     """Get the total track count for a playlist (1 API call)."""
     api = f"https://api.spotify.com/v1/playlists/{playlist_id}/tracks?limit=1&fields(total)"
@@ -730,6 +932,15 @@ def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
          below is rate-limited to death by Spotify (429 with 17h+ Retry-After).
          The CC token has its own generous rate limit and is the STANDARD way
          to access public Spotify data server-side.
+         CAVEAT: if the user's Spotify Developer app is in Development Mode
+         (the default — requires a quota-extension review to leave), the CC
+         token gets HTTP 403 on other users' playlists. In that case, fall
+         through to path 0b.
+      0b. Authorization Code OAuth (interactive: user logs into Spotify in
+         their browser). The resulting USER-SCOPED token CAN access any
+         public playlist, bypassing the Development Mode 403. Triggers
+         automatically when the CC path returns no titles, or manually via
+         the "Login to Spotify" button in Settings.
       1. Fetch the embed page (open.spotify.com/embed/playlist/{id}) via
          urllib — Spotify server-renders the first ~100 tracks in
          __NEXT_DATA__, PLUS an anonymous accessToken the embed player uses.
@@ -742,6 +953,9 @@ def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
          fall back to the 100-track embed trackList. If that also failed,
          fall back to Playwright (scroll the embed) as a last resort.
     """
+    # Tracks returned by the CC path (or None if it didn't run / failed).
+    # Used by the Authorization Code fallback below to know whether to trigger.
+    api_titles: Optional[List[str]] = None
     # --- PRIMARY path: Client Credentials (when user configured creds) ---
     logger.info("SPOTIFY IMPORT START: url=%s", url[:80])
     logger.info("SPOTIFY: config passed=%s", bool(config))
@@ -767,6 +981,7 @@ def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
                             logger.warning("SPOTIFY: Web API returned empty -- falling back to embed")
                     except Exception as e:
                         logger.warning("SPOTIFY CC Web API FAILED: %s -- falling back to embed", e, exc_info=True)
+                        api_titles = None
                 else:
                     logger.warning("SPOTIFY: could not extract playlist_id from URL")
             else:
@@ -775,6 +990,38 @@ def _import_spotify(url: str, config: Optional[dict] = None) -> List[str]:
             logger.info("SPOTIFY: no Client Credentials configured -- using anonymous/embed path (max 100 tracks)")
     else:
         logger.warning("SPOTIFY: no config passed to _import_spotify -- cannot use Client Credentials")
+
+    # --- Authorization Code fallback: if CC path failed (Development Mode 403)
+    # or returned nothing, try the interactive user-login flow. The resulting
+    # USER-SCOPED token CAN access any public playlist, bypassing the
+    # Development Mode 403 that blocks the CC token. Reuses the cached token
+    # if the user already logged in this session (no re-prompt).
+    if config and not api_titles:
+        cid = config.get("spotify_client_id", "").strip()
+        csec = config.get("spotify_client_secret", "").strip()
+        if cid and csec:
+            logger.info("SPOTIFY: CC path produced no titles -- trying Authorization Code login")
+            ac_token = _spotify_auth_code_token(cid, csec)  # cached or triggers login
+            if ac_token:
+                pid_match = re.search(r'playlist/([A-Za-z0-9]+)', url)
+                if pid_match:
+                    try:
+                        api_titles = _spotify_webapi_all_tracks(ac_token, pid_match.group(1))
+                        if api_titles:
+                            logger.info(
+                                "SPOTIFY IMPORT DONE: %d tracks via Authorization Code",
+                                len(api_titles),
+                            )
+                            return api_titles
+                        else:
+                            logger.warning("SPOTIFY Auth Code: Web API returned empty -- falling back to embed")
+                    except Exception as e:
+                        logger.warning("SPOTIFY Auth Code Web API failed: %s", e)
+                        api_titles = None
+                else:
+                    logger.warning("SPOTIFY Auth Code: could not extract playlist_id from URL")
+            else:
+                logger.info("SPOTIFY Auth Code: no token obtained (user did not log in) -- falling back to embed")
 
     logger.info("SPOTIFY: falling back to embed/anonymous path")
     embed_url = url.replace('open.spotify.com/', 'open.spotify.com/embed/')
