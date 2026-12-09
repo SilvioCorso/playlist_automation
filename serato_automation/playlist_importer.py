@@ -757,7 +757,7 @@ _spotify_ac_token_expires: float = 0.0
 # Spotify redirect URI used by the Authorization Code flow. The user MUST add
 # this exact URI to their Spotify Developer dashboard (app settings → Redirect
 # URIs), otherwise Spotify rejects the authorize request.
-_SPOTIFY_AC_REDIRECT_URI = "http://localhost:8888/callback"
+_SPOTIFY_AC_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 _SPOTIFY_AC_PORT = 8888
 _SPOTIFY_AC_SCOPES = "playlist-read-private playlist-read-public"
 _SPOTIFY_AC_WAIT_TIMEOUT = 120  # seconds to wait for the user's login
@@ -779,7 +779,7 @@ def _spotify_auth_code_login(client_id: str, client_secret: str) -> Optional[str
       5. Cache the token so repeated imports in the same session don't
          re-prompt the user.
 
-    IMPORTANT: the user must add ``http://localhost:8888/callback`` as a
+    IMPORTANT: the user must add ``http://127.0.0.1:8888/callback`` as a
     Redirect URI in their Spotify Developer dashboard, otherwise step 2
     fails with "INVALID_REDIRECT_URI".
 
