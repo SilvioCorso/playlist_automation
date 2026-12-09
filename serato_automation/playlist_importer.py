@@ -828,21 +828,23 @@ def _spotify_webapi_all_tracks(access_token: str, playlist_id: str) -> List[str]
     headers = {"Authorization": f"Bearer {access_token}"}
     all_titles: List[str] = []
 
-    def _fetch(url: str, allow_wait: bool = True) -> Optional[dict]:
-        """Fetch one page. Returns None on rate-limit (caller falls back).
-        On a 429, waits at most 3s (if allow_wait) then gives up — Spotify's
-        anonymous-token Retry-After can be absurdly long (17h+), so we never
-        block the user."""
+    def _fetch(url: str, _retries: int = 0) -> Optional[dict]:
+        """Fetch one page. Returns None on unrecoverable rate-limit.
+
+        On a 429, waits the Retry-After if it's <= 30s (appropriate for Client
+        Credentials tokens, whose 429 waits are typically 1-5s). If
+        Retry-After > 30s (the anonymous embed token gets 17h+), gives up
+        immediately so the caller falls back to the embed trackList."""
         try:
             req = urllib.request.Request(url, headers=headers)
             return json.loads(urllib.request.urlopen(req, timeout=15).read().decode())
         except urllib.error.HTTPError as e:
             if e.code == 429:
-                wait = int(e.headers.get("Retry-After", "0"))
-                if allow_wait and wait <= 3:
-                    logger.info("Spotify API 429: waiting %ds", wait)
+                wait = int(e.headers.get("Retry-After", "2"))
+                if wait <= 30 and _retries < 3:
+                    logger.info("Spotify API 429: waiting %ds (retry %d/3)", wait, _retries + 1)
                     _time.sleep(wait + 1)
-                    return _fetch(url, allow_wait=False)
+                    return _fetch(url, _retries=_retries + 1)
                 logger.warning("Spotify API 429 (Retry-After=%ds) — giving up", wait)
                 return None
             raise
@@ -850,8 +852,8 @@ def _spotify_webapi_all_tracks(access_token: str, playlist_id: str) -> List[str]
             logger.warning("Spotify API fetch error: %s", e)
             return None
 
-    # First page — if this is rate-limited, bail immediately.
-    data = _fetch(api_base + "&offset=0", allow_wait=True)
+    # First page — if this is rate-limited (429 with long wait), bail.
+    data = _fetch(api_base + "&offset=0")
     if data is None:
         return []  # caller falls back to embed trackList
     total = data.get("total", 0)
@@ -863,11 +865,13 @@ def _spotify_webapi_all_tracks(access_token: str, playlist_id: str) -> List[str]
             all_titles.append(f"{artists} - {name}" if artists else name)
     logger.info("Spotify Web API page 1: %d items, total=%d", len(all_titles), total)
 
-    # Paginate — if any page is rate-limited, return what we have so far.
+    # Paginate — the _fetch function now waits patiently on 429 (up to 30s,
+    # 3 retries) so Client Credentials tokens can paginate through all pages.
+    # If a page is truly unrecoverable (Retry-After > 30s), returns partial.
     offset = 100
     while offset < (total or 0):
         _time.sleep(0.5)
-        data = _fetch(api_base + f"&offset={offset}", allow_wait=False)
+        data = _fetch(api_base + f"&offset={offset}")
         if data is None:
             logger.warning("Spotify Web API: returning partial %d/%d tracks (rate-limited)",
                            len(all_titles), total)
