@@ -3985,6 +3985,22 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, tr("title_attention"), tr("msg_no_tracks"))
             return
 
+        # Deduplicate playlist tracks: if the same artist+title appears more
+        # than once (e.g. "Flo Rida - Low (feat. T-Pain)" listed 3 times in
+        # the playlist), keep only the FIRST occurrence. The Results tab must
+        # show each requested song once, not N times.
+        seen = set()
+        deduped = []
+        for pt in playlist_tracks:
+            key = ((pt.artist or "").strip().lower(), (pt.title or "").strip().lower())
+            if key not in seen:
+                seen.add(key)
+                deduped.append(pt)
+        if len(deduped) < len(playlist_tracks):
+            self._logger.info("Deduplicazione playlist: %d -> %d tracce uniche",
+                              len(playlist_tracks), len(deduped))
+        playlist_tracks = deduped
+
         self.match_progress.setVisible(True)
         self.match_progress.setValue(0)
         self.btn_match.setEnabled(False)
