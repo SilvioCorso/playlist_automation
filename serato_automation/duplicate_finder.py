@@ -33,12 +33,23 @@ _PAREN_RE = re.compile(r"\s*\([^)]*\)")
 _PARENS_RE = re.compile(r"[()]")
 
 
+# Strip 'ft.', 'feat.', 'featuring' and everything after them — the featuring
+# artist is NOT part of the song title for duplicate-matching purposes.
+# E.g. 'Smack That ft. Eminem' -> 'Smack That', 'Titanium feat. Sia' -> 'Titanium'
+_FEAT_RE = re.compile(
+    r"\s+(?:ft|feat|featuring|f\.?)\.?\s+.+$",
+    re.IGNORECASE,
+)
+
+
 def _dup_norm(s: str) -> str:
     """Normalise a title for duplicate matching.
 
     Lowercase, repair mojibake, strip accents, underscores -> spaces, remove
     dashes (so 'On My Mind - Diplo' -> 'on my mind diplo'), and ALWAYS strip
     parentheticals ('(MK Remix)', '(128kbit_AAC)', '(Official Video)', '(v2)').
+    Also strip 'ft.'/'feat.'/'featuring' and everything after them — the
+    featuring artist is not part of the song title for duplicate matching.
     Consistent stripping is required so two rips of the same song with DIFFERENT
     parenthetical tags still normalise to the same string.
     """
@@ -48,6 +59,9 @@ def _dup_norm(s: str) -> str:
     except Exception:
         pass
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+    # Strip featuring before dash replacement so 'Title ft. Artist - Remix'
+    # becomes 'Title' (not 'Title Artist Remix').
+    s = _FEAT_RE.sub("", s)
     s = s.replace("_", " ").replace("-", " ")
     s = _PAREN_RE.sub("", s)
     s = re.sub(r"\s+", " ", s).strip()
@@ -249,7 +263,19 @@ def find_advanced_duplicates(
         # not an exact segment of either. It KEEPS 'On My Mind' with
         # 'On My Mind - Diplo & SIDEPIECE' (splits to ['On My Mind', 'Diplo &
         # SIDEPIECE'] -> 'On My Mind' is an exact segment).
-        if not all(rep_norm in segs_cache[m] for m in members):
+        #
+        # EXCEPTION: when a member's full normalized title EQUALS rep_norm
+        # (i.e., the titles are identical after normalization), skip the segment
+        # check for that member. This is needed when the title field includes
+        # 'Artist - Title' (dash-separated): _dup_norm merges them into one
+        # string (dashes -> spaces) but _segments_normalized splits on dashes
+        # keeping them separate, so the merged string is NOT in the segment set
+        # even though the titles are clearly identical.
+        def _segment_ok(m):
+            if rep_norm == items[m][1]:
+                return True  # identical normalized titles — always OK
+            return rep_norm in segs_cache[m]
+        if not all(_segment_ok(m) for m in members):
             continue
 
         # Step 1 — artist-name exclusion: if the accordion string matches the
