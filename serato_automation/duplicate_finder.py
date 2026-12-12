@@ -28,7 +28,7 @@ from .library_reader import LibraryTrack, normalize_string, repair_mojibake
 import logging
 logger = logging.getLogger("serato.dupfinder")
 
-MIN_TOKENS = 2
+MIN_TOKENS = 1  # was 2 — single-word titles like "Infinity" must be able to cluster
 _PAREN_RE = re.compile(r"\s*\([^)]*\)")
 _PARENS_RE = re.compile(r"[()]")
 
@@ -68,8 +68,14 @@ def _dup_norm(s: str) -> str:
     return s
 
 
+_TOKEN_CLEAN_RE = re.compile(r"^[^a-z0-9]+|[^a-z0-9]+$")
+
+
 def _tokens(s: str) -> List[str]:
-    return [t for t in s.split() if re.search(r"[a-z0-9]", t)]
+    """Split into tokens, stripping leading/trailing punctuation so 'niky,'
+    and 'niky' match as the same token (needed for the inverted index to find
+    candidate pairs across titles with different punctuation)."""
+    return [_TOKEN_CLEAN_RE.sub("", t) for t in s.split() if re.search(r"[a-z0-9]", t)]
 
 
 def _segments_normalized(raw_title: str) -> set:
@@ -208,32 +214,34 @@ def find_advanced_duplicates(
         sitoks = _tokens(si)
         if not sitoks:
             continue
-        # candidates = tracks containing the rarest token of si (smallest block).
-        rarest = min(sitoks, key=lambda t: len(inv.get(t, [])))
-        for j in inv.get(rarest, []):
-            if j == i:
-                continue
-            nj = items[j][1]
-            if si == nj:
-                union(i, j)  # identical normalised titles
-                continue
-            # Determine shorter / longer normalised title.
-            if len(si) <= len(nj):
-                short_norm, long_idx = si, j
-            else:
-                short_norm, long_idx = nj, i
-            # Rule 2 + Rule 3 at PAIR level: union only if the shorter title is
-            # a SUBSTRING of the longer AND is an EXACT dash-segment of the
-            # longer's raw title. This prevents 'my mind' unioning with
-            # 'on my mind' (substring yes, but 'my mind' is not an exact segment
-            # of 'on my mind' which splits to ['on my mind']) while still
-            # unioning 'On My Mind' with 'On My Mind - Diplo & SIDEPIECE'
-            # ('On My Mind' is an exact segment of the latter).
-            # The exact-segment test implies the substring test (every normalized
-            # dash-segment is a substring of the fully-normalised title), so we
-            # only run the segment lookup (cached now).
-            if short_norm in segs_cache[long_idx]:
-                union(i, j)
+        # Collect candidates from ALL tokens (not just the rarest). The
+        # rarest-token optimization missed pairs when the rarest token was
+        # unique to the track (e.g. 'tutte' only in track 1 → track 2 was
+        # never a candidate). Now we deduplicate by j so each pair is checked
+        # at most once.
+        seen_js: Set[int] = set()
+        sitoks_sorted = sorted(set(sitoks), key=lambda t: len(inv.get(t, [])))
+        for tok in sitoks_sorted:
+            for j in inv.get(tok, []):
+                if j == i or j in seen_js:
+                    continue
+                seen_js.add(j)
+                nj = items[j][1]
+                if si == nj:
+                    union(i, j)  # identical normalised titles
+                    continue
+                # Determine shorter / longer normalised title.
+                if len(si) <= len(nj):
+                    short_norm, long_idx = si, j
+                else:
+                    short_norm, long_idx = nj, i
+                if short_norm in segs_cache[long_idx]:
+                    union(i, j)
+                    continue
+                # Rule 4: shared dash-segment (see comment below).
+                common_segs = segs_cache[i] & segs_cache[j]
+                if any(len(s) >= 4 for s in common_segs):
+                    union(i, j)
 
     # 4) Build clusters (>= 2 members).
     clusters: Dict[int, List[int]] = defaultdict(list)
@@ -244,33 +252,35 @@ def find_advanced_duplicates(
     for members in clusters.values():
         if len(members) < 2:
             continue
-        # Accordion title = the SHORTEST norm_title in the cluster (the common
-        # substring that is contained in every other member's title).
+        # Find the best rep_norm (the accordion title):
+        # 1. If the shortest full norm is a substring of every member → use it
+        #    (existing behavior: 'On My Mind' ⊆ 'On My Mind - Diplo').
+        # 2. If NOT (e.g. 'Happier - Breathe Carolina Remix' vs 'Happier - REESE
+        #    Remix' — neither is a substring of the other), find the LONGEST
+        #    shared dash-segment (e.g. 'happier') and use that as rep_norm.
         members_by_len = sorted(members, key=lambda m: len(items[m][1]))
-        rep = members_by_len[0]
-        rep_norm = items[rep][1]
+        rep_norm = items[members_by_len[0]][1]
 
-        # Rule 2 — validation: the accordion string MUST be a substring of EVERY
-        # member's title. If some member does not contain it, the cluster is a
-        # transitivity artefact -> discard it.
+        # Try the shortest-full-norm approach first.
         if not all(rep_norm in items[m][1] for m in members):
-            continue
+            # Shortest norm is NOT a substring of every member → try finding
+            # a shared segment instead (Rule 4 clusters).
+            shared = set(segs_cache[members[0]])
+            for m in members[1:]:
+                shared &= segs_cache[m]
+            # Pick the longest shared segment (most specific) that's ≥4 chars.
+            meaningful = [s for s in shared if len(s) >= 4]
+            if not meaningful:
+                continue  # no common segment → transitivity artefact, discard
+            rep_norm = max(meaningful, key=len)
+            # Validate: rep_norm must be a substring of every member's full norm.
+            if not all(rep_norm in items[m][1] for m in members):
+                continue
 
-        # Rule 3 — exact-segment match: the accordion string must EXACTLY equal
-        # one of the dash-separated segments of EVERY member's title. This
-        # rejects 'my mind' clustering with 'on my mind' / 'take my mind': the
-        # titles split to ['on my mind'] / ['take my mind'], and 'my mind' is
-        # not an exact segment of either. It KEEPS 'On My Mind' with
-        # 'On My Mind - Diplo & SIDEPIECE' (splits to ['On My Mind', 'Diplo &
-        # SIDEPIECE'] -> 'On My Mind' is an exact segment).
-        #
-        # EXCEPTION: when a member's full normalized title EQUALS rep_norm
-        # (i.e., the titles are identical after normalization), skip the segment
-        # check for that member. This is needed when the title field includes
-        # 'Artist - Title' (dash-separated): _dup_norm merges them into one
-        # string (dashes -> spaces) but _segments_normalized splits on dashes
-        # keeping them separate, so the merged string is NOT in the segment set
-        # even though the titles are clearly identical.
+        # Rule 3 — exact-segment match: rep_norm must be an EXACT dash-segment
+        # of EVERY member's title (or equal to the member's full norm).
+        # EXCEPTION: when a member's full normalized title EQUALS rep_norm,
+        # skip the segment check (identical titles).
         def _segment_ok(m):
             if rep_norm == items[m][1]:
                 return True  # identical normalized titles — always OK
@@ -285,8 +295,9 @@ def find_advanced_duplicates(
         if rep_norm in artist_norms:
             continue
 
-        # Display title: the raw title of the rep, with trailing parentheticals
-        # stripped; fall back to the norm string.
+        # Display title: the raw title of the member whose normalized title is
+        # closest to rep_norm (shortest, or the one that equals rep_norm).
+        rep = min(members, key=lambda m: len(items[m][1]))
         rep_raw = items[rep][0].title or ""
         rep_title = _PAREN_RE.sub("", rep_raw).strip() or rep_raw or rep_norm
 
