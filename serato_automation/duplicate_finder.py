@@ -238,9 +238,27 @@ def find_advanced_duplicates(
                 if short_norm in segs_cache[long_idx]:
                     union(i, j)
                     continue
-                # Rule 4: shared dash-segment (see comment below).
+                # Rule 4: shared dash-segment — two tracks share a common
+                # dash-segment (the song title) but neither full norm is a
+                # substring of the other. EXCLUDE segments that are FRAGMENTS
+                # of the artist name (e.g. 'blink' from artist 'blink-182' →
+                # the dash in the artist name splits it into 'blink' + '182',
+                # which are artist fragments, not song titles). A segment that
+                # EQUALS the full artist (e.g. 'tt le girlz' = artist
+                # 'TT LE GIRLZ') is KEPT — the user manages those manually.
                 common_segs = segs_cache[i] & segs_cache[j]
-                if any(len(s) >= 4 for s in common_segs):
+                # Build artist norms for both tracks to filter fragments.
+                pair_artists = {
+                    _dup_norm(items[i][0].artist or ""),
+                    _dup_norm(items[j][0].artist or ""),
+                }
+                pair_artists.discard("")
+                meaningful = {
+                    s for s in common_segs
+                    if len(s) >= 4
+                    and not any(s in a and s != a for a in pair_artists)
+                }
+                if meaningful:
                     union(i, j)
 
     # 4) Build clusters (>= 2 members).
@@ -268,10 +286,20 @@ def find_advanced_duplicates(
             shared = set(segs_cache[members[0]])
             for m in members[1:]:
                 shared &= segs_cache[m]
-            # Pick the longest shared segment (most specific) that's ≥4 chars.
-            meaningful = [s for s in shared if len(s) >= 4]
+            # Filter out segments that are FRAGMENTS of any member's artist
+            # (e.g. 'blink' from artist 'blink-182'). A segment that EQUALS
+            # the artist is kept (user manages those manually).
+            all_artist_norms = {
+                _dup_norm(items[m][0].artist or "") for m in members
+            }
+            all_artist_norms.discard("")
+            meaningful = [
+                s for s in shared
+                if len(s) >= 4
+                and not any(s in a and s != a for a in all_artist_norms)
+            ]
             if not meaningful:
-                continue  # no common segment → transitivity artefact, discard
+                continue  # no meaningful common segment → discard
             rep_norm = max(meaningful, key=len)
             # Validate: rep_norm must be a substring of every member's full norm.
             if not all(rep_norm in items[m][1] for m in members):
