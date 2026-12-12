@@ -256,7 +256,7 @@ def find_advanced_duplicates(
                 meaningful = {
                     s for s in common_segs
                     if len(s) >= 4
-                    and not any(s in a and s != a for a in pair_artists)
+                    and not any(s in a for a in pair_artists)
                 }
                 if meaningful:
                     union(i, j)
@@ -296,7 +296,7 @@ def find_advanced_duplicates(
             meaningful = [
                 s for s in shared
                 if len(s) >= 4
-                and not any(s in a and s != a for a in all_artist_norms)
+                and not any(s in a for a in all_artist_norms)
             ]
             if not meaningful:
                 continue  # no meaningful common segment → discard
