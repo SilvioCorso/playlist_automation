@@ -288,12 +288,12 @@ def find_advanced_duplicates(
         if not all(_segment_ok(m) for m in members):
             continue
 
-        # Step 1 — artist-name exclusion: if the accordion string matches the
-        # artist (normalised) of any member, this is an artist-keyed group -> skip.
-        artist_norms = {_dup_norm(items[m][0].artist or "") for m in members}
-        artist_norms.discard("")
-        if rep_norm in artist_norms:
-            continue
+        # NOTE: the artist-name exclusion was REMOVED. The previous code skipped
+        # groups where the accordion title matched a member's artist tag (e.g.
+        # 'TT LE GIRLZ' as both the segment and the artist). But the user wants
+        # to see ALL duplicates, even when the shared segment is the artist name
+        # — they handle different-artist cases manually by versioning (v0 + type).
+        # The artist exclusion was causing legitimate duplicates to be hidden.
 
         # Display title: the raw title of the member whose normalized title is
         # closest to rep_norm (shortest, or the one that equals rep_norm).
