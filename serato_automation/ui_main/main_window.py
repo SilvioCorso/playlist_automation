@@ -4207,10 +4207,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, tr("title_info"), tr("msg_no_missing"))
             return
 
-        # Default path = Desktop; default filename = day_month.txt
-        default_dir = os.path.join(os.path.expanduser("~"), "Desktop")
-        if not os.path.isdir(default_dir):
-            default_dir = os.path.expanduser("~")
+        # Default path: config output_folder if set, else Desktop.
+        default_dir = self.config.get("output_folder", "").strip()
+        if not default_dir or not os.path.isdir(default_dir):
+            default_dir = os.path.join(os.path.expanduser("~"), "Desktop")
+            if not os.path.isdir(default_dir):
+                default_dir = os.path.expanduser("~")
         default_name = datetime.now().strftime("%d_%m") + ".txt"
 
         filepath, _ = QFileDialog.getSaveFileName(
@@ -4224,7 +4226,13 @@ class MainWindow(QMainWindow):
         try:
             with open(filepath, "w", encoding="utf-8") as f:
                 for r in missing:
-                    line = r.playlist_track.original_line
+                    pt = r.playlist_track
+                    # Prefer the original raw line (what the user typed/pasted).
+                    # Fall back to "artist - title" if original_line is empty
+                    # (e.g. parsed from a format that didn't preserve it).
+                    line = pt.original_line
+                    if not line:
+                        line = f"{pt.artist} - {pt.title}" if pt.artist else pt.title
                     if line:
                         f.write(line + "\n")
             QMessageBox.information(self, tr("title_saved"), tr("msg_saved_missing", path=filepath, count=len(missing)))
