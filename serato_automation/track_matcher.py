@@ -931,9 +931,12 @@ class TrackMatcher:
         2. Library title is fully contained in the requested title (reverse) —
            handles the common case where the playlist has extra metadata
            suffixes like '| Coke Studio', '(Official Video)', '(Remix)' that
-           the library track doesn't have. Without this reverse check, a
-           perfect match gets only 44% via the legacy gates instead of ~98%
-           via the accounting model.
+           the library track doesn't have.
+
+        The reverse check requires the library title to have ≥2 words AND cover
+        ≥50% of the query words. This prevents 1-word library titles (e.g.
+        'Only U' → ['only']) from matching coincidentally when a single word
+        appears in a longer query (e.g. 'Gata Only' contains 'only' → false 99%).
         """
         if not title or not lib_track:
             return False
@@ -950,8 +953,11 @@ class TrackMatcher:
             # Forward: requested title fully in library
             if ordered_subsequence_length(title_words, lib_words) == len(title_words):
                 return True
-            # Reverse: library title fully in requested (handles extra suffixes)
-            if ordered_subsequence_length(lib_words, title_words) == len(lib_words):
+            # Reverse: library title fully in requested (handles extra suffixes).
+            # Require ≥2 lib words AND ≥50% coverage to avoid 1-word false positives.
+            if (len(lib_words) >= 2
+                    and len(lib_words) >= len(title_words) * 0.5
+                    and ordered_subsequence_length(lib_words, title_words) == len(lib_words)):
                 return True
         return False
 
