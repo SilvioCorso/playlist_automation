@@ -1449,6 +1449,41 @@ class TrackMatcher:
                     if len(alternatives) >= MAX_CANDIDATES:
                         break
 
+        # --- Duplicate-finder pass: use the SAME normalization as the Advanced
+        # Duplicates feature (_dup_norm strips ft./feat./parentheticals/dashes).
+        # This catches alternatives the fuzzy passes miss (e.g. 'Smack That ft.
+        # Eminem' vs 'Smack That' — the ft. suffix prevents fuzzy matching but
+        # _dup_norm strips it). Score baseline: 75 for substring/identical, 60
+        # for shared-segment, then run through the existing scoring pipeline.
+        try:
+            from serato_automation.duplicate_finder import _dup_norm, _segments_normalized
+            query_dup = _dup_norm(playlist_track.title or "")
+            if query_dup and len(query_dup) >= 4:
+                query_segs = _segments_normalized(playlist_track.title or "")
+                for idx, track in enumerate(self.library):
+                    if track.filepath in seen_paths:
+                        continue
+                    lib_dup = _dup_norm(track.title or "")
+                    if not lib_dup or len(lib_dup) < 2:
+                        continue
+                    # Check: substring match OR shared dash-segment (Rule 4 logic)
+                    is_substring = query_dup in lib_dup or lib_dup in query_dup
+                    lib_segs = _segments_normalized(track.title or "")
+                    common_segs = query_segs & lib_segs
+                    has_meaningful_common = any(len(s) >= 4 for s in common_segs)
+                    if not (is_substring or has_meaningful_common):
+                        continue
+                    # Baseline score: higher for substring, lower for shared-segment
+                    base = 75 if is_substring else 60
+                    score = self._apply_full_pipeline(base, query_words, playlist_track, track)
+                    if score >= MIN_CANDIDATE_SCORE:
+                        alternatives.append(CandidateMatch(track, score, self._confidence(score)))
+                        seen_paths.add(track.filepath)
+                        if len(alternatives) >= MAX_CANDIDATES:
+                            break
+        except Exception as e:
+            logger.warning("Duplicate-finder pass in _find_alternatives failed: %s", e)
+
         alternatives.sort(key=lambda c: c.score, reverse=True)
         return alternatives[:MAX_CANDIDATES]
 

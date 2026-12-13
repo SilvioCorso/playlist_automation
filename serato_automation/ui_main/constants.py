@@ -95,7 +95,7 @@ AUTO_SELECT_THRESHOLD = 55
 #   is usually matching on filename only (low confidence) and showing those
 #   alternatives would drown the real candidate. A matched row always shows
 #   ">=1" regardless (see ResultsTable), so this only filters the dropdown list.
-FOUNDDROP_MIN_SCORE = 47
+FOUNDDROP_MIN_SCORE = 40  # was 47 — lowered to show duplicate-finder candidates (≥40%)
 
 # QTableWidgetItem user role: list of (token, color_hex) for title word highlighting
 ROLE_WORD_COLORS = Qt.ItemDataRole.UserRole + 10
