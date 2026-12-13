@@ -1036,6 +1036,9 @@ class TrackMatcher:
                     soft_extras.add(w)
 
             # Words after the requested title subsequence → strict −20% (wrong song)
+            # BUT: if we hit 'ft'/'feat'/'featuring', everything from there on is
+            # a featuring artist (soft −3% each, NOT a title extension). This
+            # prevents 'Dilemma ft. Kelly Rowland' from scoring 56% instead of ~97%.
             title_out_ordered = _outside_tokens_ordered(title_seg)
             if req_title_ordered and title_out_ordered:
                 ni = 0
@@ -1045,8 +1048,21 @@ class TrackMatcher:
                         ni += 1
                         subseq_end = idx + 1
                 if ni == len(req_title_ordered):
-                    for w in title_out_ordered[subseq_end:]:
-                        if _is_extra(w) and not _recovered_by_filename(w):
+                    # Find 'ft'/'feat'/'featuring' in the remaining words.
+                    feat_start = None
+                    for idx, w in enumerate(title_out_ordered[subseq_end:]):
+                        if w in ("ft", "feat", "featuring", "f"):
+                            feat_start = subseq_end + idx
+                            break
+                    for idx, w in enumerate(title_out_ordered[subseq_end:]):
+                        abs_idx = subseq_end + idx
+                        if not _is_extra(w) or _recovered_by_filename(w):
+                            continue
+                        if feat_start is not None and abs_idx >= feat_start:
+                            # Featuring artist info → soft penalty (not title extension)
+                            soft_extras.add(w)
+                        else:
+                            # True title extension before any 'ft' → strict penalty
                             penalties += _STRICT_EXTRA_TITLE_PENALTY
                             strict_title_extension = True
 
