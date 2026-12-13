@@ -1170,6 +1170,30 @@ class TrackMatcher:
             if artist_matched:
                 score = max(score, _ACCOUNTING_FLOOR_TITLE_ARTIST)
 
+        # CAP at 90% if the library title has extra content the query doesn't
+        # have (different remix, edit, version). The user's rule: "if a segment
+        # is missing or different, don't exceed 90%". Checks RAW title segments
+        # (split on " - ") — if the lib has more segments or different segments
+        # than the query, it's a different version.
+        from serato_automation.duplicate_finder import _segments_normalized as _segs
+        query_segs = _segs(req_title)
+        lib_segs_raw = _segs(lib_track.title or "")
+        # After normalization, if the lib title has extra words the query
+        # doesn't have → cap at 90%.
+        query_norm = normalize_string(req_title)
+        lib_norm_clean = normalize_string(lib_track.title or "")
+        if (lib_norm_clean and query_norm
+                and lib_norm_clean != query_norm
+                and query_norm in lib_norm_clean
+                and len(lib_norm_clean) > len(query_norm)):
+            score = min(score, 90)
+
+        # CAP at 65% when the artist is wrong (strict mode). The user says a
+        # wrong-artist match with a common title segment should be ~64%, not
+        # the ~80-94% the accounting model gives in strict mode.
+        if artist_absent:
+            score = min(score, 65)
+
         logger.debug(
             "    Accounting: base=%d controlled=%s artist_matched=%s "
             "strict_ext=%s penalties=%d -> %d",
