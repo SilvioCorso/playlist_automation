@@ -323,11 +323,20 @@ def find_advanced_duplicates(
         # — they handle different-artist cases manually by versioning (v0 + type).
         # The artist exclusion was causing legitimate duplicates to be hidden.
 
-        # Display title: the raw title of the member whose normalized title is
-        # closest to rep_norm (shortest, or the one that equals rep_norm).
+        # Display title: if rep_norm was set from a shared segment (Rule 4),
+        # use rep_norm directly as the accordion title — NOT the full raw
+        # track title. This makes it obvious WHAT the shared string is.
+        # E.g. shared segment 'chuck willis' -> accordion title 'chuck willis',
+        # NOT '1957 HITS ARCHIVE: C. C. Rider - Chuck Willis'.
+        shortest_norm = items[members_by_len[0]][1]
         rep = min(members, key=lambda m: len(items[m][1]))
-        rep_raw = items[rep][0].title or ""
-        rep_title = _PAREN_RE.sub("", rep_raw).strip() or rep_raw or rep_norm
+        if rep_norm != shortest_norm:
+            # Rule 4 cluster — rep_norm IS the shared segment.
+            rep_title = rep_norm
+        else:
+            # Substring/identical cluster — use the raw title (stripped).
+            rep_raw = items[rep][0].title or ""
+            rep_title = _PAREN_RE.sub("", rep_raw).strip() or rep_raw or rep_norm
 
         members_scored: List[Tuple[LibraryTrack, int]] = []
         for m in members:
