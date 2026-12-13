@@ -24,6 +24,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Set
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from serato_automation.ignore_words import strip_ignore_phrases
 
 logger = logging.getLogger('serato.library')
 
@@ -185,6 +186,8 @@ def normalize_string(s: str) -> str:
     - Treat underscores as word separators ('Bellini_Music' -> 'bellini music')
     - Remove parenthetical content like (128kbit_AAC), (Radio Edit), (Original Mix)
     - Drop leading articles and 4-digit year numbers
+    - Strip ignore phrases (Extended Mix, Club Mix, Official Video, …) —
+      see serato_automation/ignore_words.py and {config_dir}/ignore_words.txt
     """
     if not s:
         return ""
@@ -205,6 +208,9 @@ def normalize_string(s: str) -> str:
     s = re.sub(r'[^\w\s]', ' ', s)
     s = re.sub(r'\b\d{4}\b', '', s)
     s = re.sub(r'\s+', ' ', s).strip()
+    # Strip ignore phrases (Extended Mix, Club Mix, …) so two rips of the
+    # same song with different release tags still match.
+    s = strip_ignore_phrases(s)
     return s
 
 

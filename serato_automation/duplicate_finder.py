@@ -24,6 +24,7 @@ import unicodedata
 from typing import Dict, List, Tuple
 
 from .library_reader import LibraryTrack, normalize_string, repair_mojibake
+from .ignore_words import strip_ignore_phrases
 
 import logging
 logger = logging.getLogger("serato.dupfinder")
@@ -65,6 +66,9 @@ def _dup_norm(s: str) -> str:
     s = s.replace("_", " ").replace("-", " ")
     s = _PAREN_RE.sub("", s)
     s = re.sub(r"\s+", " ", s).strip()
+    # Strip ignore phrases (Extended Mix, Club Mix, …) so two rips with
+    # different release tags cluster together.
+    s = strip_ignore_phrases(s)
     return s
 
 

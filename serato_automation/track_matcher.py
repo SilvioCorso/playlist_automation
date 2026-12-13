@@ -291,7 +291,7 @@ def _relevance_tokens(text: str) -> List[str]:
     text = text.replace("_", " ")
     text = re.sub(r"[^\w\s]", " ", text)
     text = re.sub(r"\b\d{4}\b", " ", text)
-    return [w for w in text.split() if len(w) >= 2]
+    return [w for w in text.split() if len(w) >= 1]
 
 
 def _split_paren_tokens(text: str) -> Tuple[set, set]:
@@ -435,7 +435,7 @@ def compute_word_colors(
         gentle = re.sub(r"[\u0300-\u036f]", "", gentle)
         gentle = re.sub(r"[^\w\s]", "", gentle)
         for w in gentle.split():
-            if len(w) >= 2:
+            if len(w) >= 1:
                 pool_words.add(w)
 
     result: List[Tuple[str, str]] = []
@@ -446,13 +446,13 @@ def compute_word_colors(
 
         # Normalise token with both strategies
         norm_split = normalize_string(token).split()
-        meaningful_norm = [w for w in norm_split if len(w) >= 2]
+        meaningful_norm = [w for w in norm_split if len(w) >= 1]
 
         gentle = token.lower()
         gentle = unicodedata.normalize("NFKD", gentle)
         gentle = re.sub(r"[\u0300-\u036f]", "", gentle)
         gentle = re.sub(r"[^\w\s]", "", gentle)
-        gentle_parts = [w for w in gentle.split() if len(w) >= 2]
+        gentle_parts = [w for w in gentle.split() if len(w) >= 1]
         if len(gentle) >= 2 and gentle not in gentle_parts:
             gentle_parts.append(gentle)
 
@@ -940,14 +940,14 @@ class TrackMatcher:
         """
         if not title or not lib_track:
             return False
-        title_words = [w for w in normalize_string(title).split() if len(w) >= 2]
+        title_words = [w for w in normalize_string(title).split() if len(w) >= 1]
         if not title_words:
             return False
         for field_val in (lib_track.filename_stem, lib_track.title):
             fn = normalize_string(field_val or "")
             if not fn:
                 continue
-            lib_words = [w for w in fn.split() if len(w) >= 2]
+            lib_words = [w for w in fn.split() if len(w) >= 1]
             if not lib_words:
                 continue
             # Forward: requested title fully in library
@@ -1242,9 +1242,9 @@ class TrackMatcher:
         if not title or not lib_track or score < 30:
             return score
 
-        # Normalise the requested title and extract words (>= 2 chars)
+        # Normalise the requested title and extract words (>= 1 char)
         title_norm = normalize_string(title)
-        title_words = [w for w in title_norm.split() if len(w) >= 2]
+        title_words = [w for w in title_norm.split() if len(w) >= 1]
         if not title_words:
             return score
 
