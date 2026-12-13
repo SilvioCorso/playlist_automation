@@ -925,8 +925,15 @@ class TrackMatcher:
     # ---------------------------------------------------------------
 
     def _title_fully_matched(self, title: str, lib_track: LibraryTrack) -> bool:
-        """True when every requested title word appears, in order, in the found
-        Filename or Song Serato (parentheses ignored, accents/mojibake folded).
+        """True when the titles fully match in EITHER direction:
+
+        1. Requested title is fully contained in the library title (forward).
+        2. Library title is fully contained in the requested title (reverse) —
+           handles the common case where the playlist has extra metadata
+           suffixes like '| Coke Studio', '(Official Video)', '(Remix)' that
+           the library track doesn't have. Without this reverse check, a
+           perfect match gets only 44% via the legacy gates instead of ~98%
+           via the accounting model.
         """
         if not title or not lib_track:
             return False
@@ -935,7 +942,16 @@ class TrackMatcher:
             return False
         for field_val in (lib_track.filename_stem, lib_track.title):
             fn = normalize_string(field_val or "")
-            if fn and ordered_subsequence_length(title_words, fn.split()) == len(title_words):
+            if not fn:
+                continue
+            lib_words = [w for w in fn.split() if len(w) >= 2]
+            if not lib_words:
+                continue
+            # Forward: requested title fully in library
+            if ordered_subsequence_length(title_words, lib_words) == len(title_words):
+                return True
+            # Reverse: library title fully in requested (handles extra suffixes)
+            if ordered_subsequence_length(lib_words, title_words) == len(lib_words):
                 return True
         return False
 
