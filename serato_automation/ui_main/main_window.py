@@ -4207,15 +4207,15 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, tr("title_info"), tr("msg_no_missing"))
             return
 
-        event_name = self.crate_name_input.text().strip() or "Playlist"
-        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
-        default_dir = self.config.get("output_folder", os.path.join(os.path.expanduser("~"), "Desktop"))
+        # Default path = Desktop; default filename = day_month.txt
+        default_dir = os.path.join(os.path.expanduser("~"), "Desktop")
         if not os.path.isdir(default_dir):
             default_dir = os.path.expanduser("~")
+        default_name = datetime.now().strftime("%d_%m") + ".txt"
 
         filepath, _ = QFileDialog.getSaveFileName(
             self, tr("dlg_save_missing"),
-            os.path.join(default_dir, f"Brani_Mancanti_{event_name}_{timestamp}.txt"),
+            os.path.join(default_dir, default_name),
             tr("filter_text"),
         )
         if not filepath:
