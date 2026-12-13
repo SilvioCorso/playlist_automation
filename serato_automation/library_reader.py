@@ -184,7 +184,8 @@ def normalize_string(s: str) -> str:
     - Repair double-encoded UTF-8 (mojibake) so 'PreparÃ³' == 'Preparó'
     - Strip accents / combining marks via NFKD ('ó' -> 'o', 'é' -> 'e')
     - Treat underscores as word separators ('Bellini_Music' -> 'bellini music')
-    - Remove parenthetical content like (128kbit_AAC), (Radio Edit), (Original Mix)
+    - Remove parenthetical content: round (), square [], curly {}
+    - Strip ft./feat./featuring and everything after (featuring artist info)
     - Drop leading articles and 4-digit year numbers
     - Strip ignore phrases (Extended Mix, Club Mix, Official Video, …) —
       see serato_automation/ignore_words.py and {config_dir}/ignore_words.txt
@@ -194,8 +195,12 @@ def normalize_string(s: str) -> str:
     # Repair mojibake BEFORE lowercasing (lowercasing corrupts the cp1252 round-trip)
     s = repair_mojibake(s)
     s = s.lower().strip()
-    # Strip parenthetical content first: (128kbit_AAC), (Radio Edit), etc.
+    # Strip parenthetical content: round (), square [], curly {}
     s = re.sub(r'\([^)]*\)', '', s)
+    s = re.sub(r'\[[^\]]*\]', '', s)
+    s = re.sub(r'\{[^}]*\}', '', s)
+    # Strip ft./feat./featuring and everything after (featuring artist info)
+    s = re.sub(r'\s+(?:ft|feat|featuring|f)\.?\s+.+$', '', s)
     # NFKD decomposition separates base chars from combining marks
     s = unicodedata.normalize('NFKD', s)
     # Strip combining diacritical marks (U+0300 to U+036F range)

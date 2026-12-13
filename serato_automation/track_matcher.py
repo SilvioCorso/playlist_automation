@@ -127,6 +127,8 @@ _PSYTRANCE_PATTERN = re.compile(r"\bpsy\b", re.IGNORECASE)
 # Matches a parenthesised segment, e.g. "(Original Mix)" — used to detect words
 # that live inside parentheses (treated as even lower relevance).
 _PAREN_RE = re.compile(r"\(([^)]*)\)")
+_BRACKET_RE = re.compile(r"\[([^\]]*\]?)\]|\(([^)]*)\)|\{([^}]*)\}")  # round, square, curly
+_FT_RE = re.compile(r"\s+(?:ft|feat|featuring|f)\.?\s+.+$", re.IGNORECASE)
 
 # "Low relevance" descriptor words: when one of these appears in the FOUND track
 # but not in the request, it must NOT cap the score to 70% (as a real extra word
@@ -294,26 +296,50 @@ def _relevance_tokens(text: str) -> List[str]:
     return [w for w in text.split() if len(w) >= 1]
 
 
+def _strip_brackets_and_ft(text: str) -> str:
+    """Remove round (), square [], curly {} bracket content AND everything
+    after ft./feat./featuring from *text*. This ensures the accounting model
+    doesn't penalise bracket/featuring content as 'title extension'."""
+    if not text:
+        return text
+    # Strip ft./feat./featuring and everything after
+    text = _FT_RE.sub("", text)
+    # Strip all bracket types
+    text = re.sub(r'\([^)]*\)', ' ', text)
+    text = re.sub(r'\[[^\]]*\]', ' ', text)
+    text = re.sub(r'\{[^}]*\}', ' ', text)
+    return text
+
+
 def _split_paren_tokens(text: str) -> Tuple[set, set]:
     """Split *text* tokens into (outside_parentheses, inside_parentheses) sets.
 
-    Words inside parentheses are considered even lower relevance than the same
-    word outside, so callers penalise them more gently.
+    Handles round (), square [], and curly {} brackets. Words inside brackets
+    are considered even lower relevance than the same word outside, so callers
+    penalise them more gently. Also strips ft./feat./featuring suffix.
     """
     if not text:
         return set(), set()
-    outside = set(_relevance_tokens(_PAREN_RE.sub(" ", text)))
+    cleaned = _strip_brackets_and_ft(text)
+    outside = set(_relevance_tokens(cleaned))
+    # Collect bracket contents for the paren set
     paren: set = set()
-    for seg in _PAREN_RE.findall(text):
+    for seg in re.findall(r'\(([^)]*)\)', text):
+        paren.update(_relevance_tokens(seg))
+    for seg in re.findall(r'\[([^\]]*)\]', text):
+        paren.update(_relevance_tokens(seg))
+    for seg in re.findall(r'\{([^}]*)\}', text):
         paren.update(_relevance_tokens(seg))
     return outside, paren
 
 
 def _outside_tokens_ordered(text: str) -> List[str]:
-    """Tokenise *text* outside parentheses, preserving order."""
+    """Tokenise *text* outside ALL bracket types + after ft. stripping,
+    preserving order."""
     if not text:
         return []
-    return _relevance_tokens(_PAREN_RE.sub(" ", text))
+    cleaned = _strip_brackets_and_ft(text)
+    return _relevance_tokens(cleaned)
 
 
 def _split_song_title_segments(title: str) -> Tuple[str, str, str]:
@@ -927,16 +953,15 @@ class TrackMatcher:
     def _title_fully_matched(self, title: str, lib_track: LibraryTrack) -> bool:
         """True when the titles fully match in EITHER direction:
 
-        1. Requested title is fully contained in the library title (forward).
-        2. Library title is fully contained in the requested title (reverse) —
-           handles the common case where the playlist has extra metadata
-           suffixes like '| Coke Studio', '(Official Video)', '(Remix)' that
-           the library track doesn't have.
+        1. Forward: requested title fully in library (as ordered subsequence).
+        2. Reverse: library title is a PREFIX of the requested title — handles
+           the common case where the playlist has extra metadata suffixes
+           ('Missing - Todd Terry Remix' vs 'Missing'). Uses PREFIX (not
+           subsequence) so 'Only' doesn't match 'Gata Only' (not a prefix).
 
-        The reverse check requires the library title to have ≥2 words AND cover
-        ≥50% of the query words. This prevents 1-word library titles (e.g.
-        'Only U' → ['only']) from matching coincidentally when a single word
-        appears in a longer query (e.g. 'Gata Only' contains 'only' → false 99%).
+        The reverse check allows 1-word library titles (e.g. 'Missing') when
+        they are the FIRST word(s) of the query — this is a true prefix match,
+        not a scattered subsequence.
         """
         if not title or not lib_track:
             return False
@@ -950,15 +975,17 @@ class TrackMatcher:
             lib_words = [w for w in fn.split() if len(w) >= 1]
             if not lib_words:
                 continue
-            # Forward: requested title fully in library
+            # Forward: requested title fully in library (subsequence)
             if ordered_subsequence_length(title_words, lib_words) == len(title_words):
                 return True
-            # Reverse: library title fully in requested (handles extra suffixes).
-            # Require ≥2 lib words AND ≥50% coverage to avoid 1-word false positives.
-            if (len(lib_words) >= 2
-                    and len(lib_words) >= len(title_words) * 0.5
-                    and ordered_subsequence_length(lib_words, title_words) == len(lib_words)):
-                return True
+            # Reverse: library title is a PREFIX of the requested title.
+            # This is stricter than subsequence — the lib words must match
+            # the FIRST N words of the query, in order, with no gaps.
+            # Allows 1-word titles ('Missing' = prefix of 'missing todd terry remix')
+            # but blocks scattered matches ('only' is NOT a prefix of 'gata only').
+            if len(lib_words) <= len(title_words):
+                if title_words[:len(lib_words)] == lib_words:
+                    return True
         return False
 
     def _score_accounting(
